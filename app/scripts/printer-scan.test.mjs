@@ -1,6 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { parseWindowsPrinterOutput } from '../src/lib/hardware/windows-printers.ts'
+import { canAttemptPrint } from '../src/lib/printing/printer-readiness.ts'
 
 test('empty discovery produces no placeholder printers', () => {
   for (const value of ['', '[]', 'null']) assert.deepEqual(parseWindowsPrinterOutput(value), [])
@@ -15,9 +16,14 @@ test('single printer and Unicode names survive Windows JSON output', () => {
 test('missing telemetry is unknown instead of silently online', () => {
   assert.equal(parseWindowsPrinterOutput('{"Name":"Installed printer"}')[0].status, 'unknown')
 })
+
+test('fallback discovery retains physical queues and excludes identified virtual queues', () => {
+  const printers=parseWindowsPrinterOutput(JSON.stringify([{Name:'EPSON [JNC] Café',WindowsStatus:'Normal'},{Name:'Microsoft Print to PDF',VirtualQueue:true}]))
+  assert.deepEqual(printers.filter(printer=>!printer.isVirtual).map(printer=>printer.name),['EPSON [JNC] Café'])
+})
 test('offline and paper-jam telemetry take precedence over idle or printing', () => {
   const printers = parseWindowsPrinterOutput(JSON.stringify([
-    { Name: 'Offline', WorkOffline: true, PrinterStatus: 3, WindowsStatus: 'Normal' },
+    { Name: 'Offline', WorkOffline: true, PrinterStatus: 3, WindowsStatus: 'Offline' },
     { Name: 'Jammed', PrinterStatus: 4, DetectedErrorState: 8, WindowsStatus: 'Printing, PaperJam' },
   ]))
   const offline = printers.find(printer => printer.name === 'Offline')
@@ -25,6 +31,23 @@ test('offline and paper-jam telemetry take precedence over idle or printing', ()
   assert.equal(offline.status, 'offline')
   assert.equal(jammed.status, 'error')
   assert.deepEqual(jammed.issues, ['Paper jam'])
+})
+
+test('conflicting native idle and stale offline readings remain selectable without claiming readiness',()=>{
+  for(const patch of [{WorkOffline:true},{DetectedErrorState:9},{ExtendedPrinterStatus:8}]){
+    const [printer]=parseWindowsPrinterOutput(JSON.stringify({Name:'Working EPSON',WindowsStatus:'Normal',...patch}))
+    assert.equal(printer.status,'unknown');assert.equal(canAttemptPrint(printer),true)
+    assert.match(printer.issues.join(' '),/Conflicting/)
+  }
+})
+
+test('low supplies permit submission while actual native faults remain blocked',()=>{
+  const [low]=parseWindowsPrinterOutput(JSON.stringify({Name:'Low supplies',WindowsStatus:'Normal',DetectedErrorState:5}))
+  assert.equal(low.status,'attention');assert.equal(canAttemptPrint(low),true)
+  for(const flag of ['Offline','PaperOut','PaperJam','Paused','Error']){
+    const [printer]=parseWindowsPrinterOutput(JSON.stringify({Name:'Fault',WindowsStatus:flag}))
+    assert.equal(canAttemptPrint(printer),false)
+  }
 })
 test('low supplies and stopped queues are not marked available', () => {
   const [low, stopped] = parseWindowsPrinterOutput(JSON.stringify([

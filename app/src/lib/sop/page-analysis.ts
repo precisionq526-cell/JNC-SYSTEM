@@ -20,12 +20,13 @@ function coverage(blocks: TextBlock[], kind: string, bounds: number[]) {
   }
   return grid.size / (columns * rows)
 }
-export async function analyzePrintFiles(files: File[], options: Record<string, unknown>) {
+export async function analyzePrintFiles(files: File[], options: Record<string, unknown>, onPrepared?: (index: number, pdf: Buffer, hash: string) => Promise<void>) {
   const mupdf = await import('mupdf'), pages: AnalyzedPage[] = [], hashes: { name: string; hash: string; pageCount: number }[] = []
   const monochrome = /b&w|black|monochrome|grayscale/i.test(String(options['Print Color'] ?? options['Color Mode'] ?? 'B&W'))
   for (const [fileIndex, file] of files.entries()) {
     const bytes = Buffer.from(await file.arrayBuffer()), hash = createHash('sha256').update(bytes).digest('hex')
     const pdf = await prepareFilePdf(bytes, file.name, file.type, options)
+    await onPrepared?.(fileIndex, pdf, hash)
     const doc = mupdf.Document.openDocument(pdf, 'application/pdf')
     try {
       const count = doc.countPages()

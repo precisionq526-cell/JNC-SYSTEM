@@ -1,5 +1,5 @@
 'use client'
-import { checkAdminDataHealthAction } from '@/lib/actions/admin-data'
+import { checkAdminDataHealthAction } from '@/lib/admin/read-client'
 import { useAdminData } from './use-admin-data'
 import DataStatus from './data-status'
 import { Database, ChevronDown } from 'lucide-react'

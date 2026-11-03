@@ -1,6 +1,7 @@
 'use client'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createClient } from '@/lib/supabase/client'
+import { ADMIN_ORDERS_CHANGED } from '@/lib/admin/order-events'
 
 export function useAdminData<T>(action: () => Promise<{ ok: true; data: T } | { ok: false; error: string }>, intervalMs = 15000) {
   const [data, setData] = useState<T | null>(null)
@@ -22,7 +23,7 @@ export function useAdminData<T>(action: () => Promise<{ ok: true; data: T } | { 
         if (!mounted.current || id !== requestId.current) return
         if (result.ok) { setData(result.data); setError(null); setUpdatedAt(new Date().toISOString()) }
         else setError(result.error)
-      } catch { if (mounted.current && id === requestId.current) setError('Database connection unavailable. Automatic refresh will retry.') }
+      } catch { if (mounted.current && id === requestId.current) setError('The application could not complete the refresh request. Automatic refresh will retry.') }
       finally { if (mounted.current && id === requestId.current) setLoading(false) }
     }
     inFlight.current = run()
@@ -34,12 +35,18 @@ export function useAdminData<T>(action: () => Promise<{ ok: true; data: T } | { 
     mounted.current = true
     let timer: ReturnType<typeof setTimeout>
     let stopped = false
-    const poll = async () => { await refresh(); if (!stopped) timer = setTimeout(poll, intervalMs) }
+    const poll = async () => {
+      if (document.visibilityState !== 'hidden') await refresh()
+      if (!stopped) timer = setTimeout(poll, intervalMs)
+    }
     void poll()
     const wake = () => { if (document.visibilityState === 'visible') void refresh() }
     window.addEventListener('online', wake)
     window.addEventListener('focus', wake)
     document.addEventListener('visibilitychange', wake)
+    window.addEventListener(ADMIN_ORDERS_CHANGED, wake)
+    const localChannel = typeof BroadcastChannel === 'undefined' ? null : new BroadcastChannel(ADMIN_ORDERS_CHANGED)
+    if (localChannel) localChannel.onmessage = wake
     return () => {
       stopped = true; mounted.current = false; clearTimeout(timer)
       // Invalidate the current asynchronous request; this ref is a counter, not a DOM node.
@@ -47,12 +54,16 @@ export function useAdminData<T>(action: () => Promise<{ ok: true; data: T } | { 
       requestId.current++
       window.removeEventListener('online', wake); window.removeEventListener('focus', wake)
       document.removeEventListener('visibilitychange', wake)
+      window.removeEventListener(ADMIN_ORDERS_CHANGED, wake); localChannel?.close()
     }
   }, [refresh, intervalMs])
 
   useEffect(() => {
     let debounce: ReturnType<typeof setTimeout>
-    const changed = () => { clearTimeout(debounce); debounce = setTimeout(() => void refresh(), 400) }
+    const changed = () => {
+      if (document.visibilityState === 'hidden') return
+      clearTimeout(debounce); debounce = setTimeout(() => void refresh(), 400)
+    }
     const channel = supabase.channel('admin-live-' + crypto.randomUUID())
     for (const table of ['orders', 'order_files', 'queue_entries', 'queue_settings', 'hardware_devices']) {
       channel.on('postgres_changes', { event: '*', schema: 'public', table }, changed)

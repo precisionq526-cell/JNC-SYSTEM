@@ -40,6 +40,9 @@ export function buildPrintPlan(options: Record<string, unknown>, pageCount: numb
 export function printerPaperKind(paper: string, sizes: { kind: number; width: number; height: number }[]) {
   const points = PAPER_POINTS[paper]
   if (!points) throw new Error('Unsupported paper size.')
+  // Some Windows 10 drivers cannot expose PaperSizes to this account. Request
+  // the standard Windows size instead of blocking a valid installed printer.
+  if (!sizes.length) return ({ A4: 9, Short: 1, Letter: 1, Long: 14, Legal: 5 } as Record<string, number>)[paper]
   const [width, height] = points.map(value => value / 72 * 100)
   const match = sizes.find(size => Math.abs(Math.min(size.width, size.height) - width) < 3 && Math.abs(Math.max(size.width, size.height) - height) < 3)
   if (!match) throw new Error(`The selected printer driver does not offer ${paper} paper. Add that size in Windows printer preferences or choose a compatible printer.`)

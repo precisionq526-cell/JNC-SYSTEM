@@ -7,6 +7,8 @@ import { isUuid } from '@/lib/utils/uuid'
 import { firstRelation, relationList } from '@/lib/supabase/relations'
 import type { Order, OrderFile } from '@/lib/types/database'
 import { readPaymentNotes } from '@/lib/kiosk/payment'
+import { ticketEmailState, ticketEmailConfiguration } from '@/lib/server/ticket-email'
+import { automaticPrintingState } from '@/lib/printing/automatic-print'
 
 export async function getAdminOrderDetailAction(orderId: string) {
   const auth = await requireAdmin()
@@ -31,8 +33,15 @@ export async function getAdminOrderDetailAction(orderId: string) {
     return { id: file.id, file_name: file.file_name, file_type: file.file_type, file_size: file.file_size, availability }
   }))
   const history = await supabaseAdmin.from('audit_log').select('id,created_at,metadata').eq('event_type', 'print_submitted')
-    .contains('metadata', { orderId }).order('created_at', { ascending: false }).limit(20)
+    .contains('metadata', { orderId }).order('created_at', { ascending: false }).limit(200)
+  const [runs, checks] = await Promise.all([
+    supabaseAdmin.from('order_print_runs').select('id,file_id,printer_name,status,side,manual_copy,accepted_at,completed_at,error,evidence').eq('order_id', orderId).order('created_at'),
+    supabaseAdmin.from('order_finishing_checks').select('operation,verified_at').eq('order_id', orderId),
+  ])
   return { ok: true as const, data: { order: row.data as Order, service: firstRelation(row.data.services) as { name: string; slug: string } | null,
     queue: relationList(row.data.queue_entries)?.[0] as { queue_number: number; status: string } | undefined,
-    payment: readPaymentNotes(row.data.customer_notes), files, printHistory: history.data ?? [], historyError: history.error ? 'Print history could not be loaded.' : null } }
+    ticketEmail:ticketEmailState(orderId), emailConfigured:ticketEmailConfiguration().configured,
+    automaticPrinting:automaticPrintingState(),
+    payment: readPaymentNotes(row.data.customer_notes), files, printHistory: history.data ?? [], historyError: history.error ? 'Print history could not be loaded.' : null,
+    printRuns: runs.data ?? [], finishingChecks: checks.data ?? [], workflowError: runs.error || checks.error ? 'Verified print tracking is unavailable. Apply 20261027_verified_print_workflow.sql and check the database connection.' : null } }
 }

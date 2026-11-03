@@ -1,5 +1,8 @@
 import type { KioskOptionValue, KioskServiceSummary, KioskOptionSummary } from './order-draft'
 import type { Service, ServiceOption } from '@/lib/types/database'
+import { readPageLayout } from '@/lib/printing/page-layout'
+
+export const customerOptionVisible = (option: { name: string }) => !/back[ -]?to[ -]?back|duplex/i.test(option.name)
 
 export function normalizeService(service: Service): KioskServiceSummary {
   return { id: service.id, name: service.name, slug: service.slug, description: service.description ?? '', icon: service.icon,
@@ -38,6 +41,7 @@ export function parsePrintPages(value: unknown, pageCount?: number): number[] | 
 }
 
 export function validatePrintOptions(options: Record<string, unknown>, pageCounts: number[] = []): string | null {
+  try { readPageLayout(options['Page layout']) } catch (error) { return error instanceof Error ? error.message : 'Invalid page layout.' }
   const margin=Number(options['Print margin (mm)'] ?? 0)
   if(!Number.isFinite(margin) || margin<0 || margin>40)return 'Print margin must be between 0 and 40 mm.'
   const copies = options.Copies
@@ -52,7 +56,7 @@ export function validatePrintOptions(options: Record<string, unknown>, pageCount
 }
 
 export function restoreConfiguredOptions(definitions: KioskOptionSummary[], saved: Record<string, KioskOptionValue>) {
-  return {...Object.fromEntries(['Finishing','Print margin (mm)'].filter(key=>saved[key]!==undefined).map(key=>[key,saved[key]])),...Object.fromEntries(definitions.filter(option => saved[option.name] !== undefined &&
+  return {...Object.fromEntries(['Finishing','Print margin (mm)','Page layout'].filter(key=>saved[key]!==undefined).map(key=>[key,saved[key]])),...Object.fromEntries(definitions.filter(option => customerOptionVisible(option) && saved[option.name] !== undefined &&
     (option.optionType !== 'select' && option.optionType !== 'toggle' || (option.optionType === 'toggle' ? ['Yes', 'No'] : option.choices).includes(String(saved[option.name]))))
     .map(option => [option.name, saved[option.name]]))}
 }

@@ -35,6 +35,11 @@ export function OrderQueueClient({
   const [hasLiveUpdate, setHasLiveUpdate] = useState(false)
   const [isPaid,setIsPaid] = useState(false)
   const [notified, setNotified] = useState(false)
+  useEffect(() => {
+    if (process.env.NEXT_PUBLIC_KIOSK_CLOUD !== '1' || !ticket?.orderId || ticket.kind === 'payment-pending') return
+    // Awaited by its own HTTP handler; SMTP never blocks ticket display.
+    void fetch('/api/order/ticket-email', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ orderId: ticket.orderId }) }).catch(() => {})
+  }, [ticket?.orderId, ticket?.kind, liveStatus])
 
   useEffect(() => {
     if (!ticket?.orderId || !ticket.synced) return

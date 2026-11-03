@@ -17,6 +17,7 @@
 # Dependencies and generated builds
 **/node_modules/
 **/.next/
+**/.next-*/
 **/out/
 **/coverage/
 **/.vercel/
@@ -30,6 +31,10 @@
 /PROGRESS.md
 **/KioskFiles/
 **/uploads/
+# This is application source, not uploaded customer files.
+!/app/src/app/api/order/uploads/
+/app/src/app/api/order/uploads/*
+!/app/src/app/api/order/uploads/route.ts
 **/print-receipts/
 **/payment-proofs/
 **/student-proofs/

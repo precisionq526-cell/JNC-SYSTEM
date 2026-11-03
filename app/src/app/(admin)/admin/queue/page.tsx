@@ -1,5 +1,3 @@
-import { QueueManager } from '@/components/admin/queue-manager'
+import { redirect } from 'next/navigation'
 
-export default function Page() {
-  return <QueueManager lane="all" />
-}
+export default function QueuePage() { redirect('/admin/walk-ins') }

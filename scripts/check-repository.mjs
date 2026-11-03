@@ -14,7 +14,8 @@ const patterns=[
 ]
 for(const name of names){
   const base=path.posix.basename(name),example=base==='.env.example'
-  if((base.startsWith('.env')&&!example)||/(^|\/)(node_modules|\.next|\.runtime|\.temp|\.cache|\.branches|output|tmp|uploads|print-receipts|payment-proofs|student-proofs)(\/|$)/i.test(name)||/\.(?:sqlite(?:-\w+)?|db(?:-\w+)?|pem|key|pfx|p12|log|tsbuildinfo)$/i.test(base))failures.push({file:name,issue:'private or generated artifact'})
+  const uploadApiSource=name==='app/src/app/api/order/uploads/route.ts'
+  if((base.startsWith('.env')&&!example)||(!uploadApiSource&&/(^|\/)(node_modules|\.next|\.runtime|\.temp|\.cache|\.branches|output|tmp|uploads|print-receipts|payment-proofs|student-proofs)(\/|$)/i.test(name))||/\.(?:sqlite(?:-\w+)?|db(?:-\w+)?|pem|key|pfx|p12|log|tsbuildinfo)$/i.test(base))failures.push({file:name,issue:'private or generated artifact'})
   if(/\.(?:pdf|docx?|xlsx?|pptx?|csv)$/i.test(base)&&!name.startsWith('app/tests/fixtures/'))failures.push({file:name,issue:'document upload outside an explicit synthetic fixture folder'})
   const data=execFileSync('git',['show',':'+name],{cwd:root,maxBuffer:110*1024*1024})
   if(data.length>=100*1024*1024)failures.push({file:name,issue:'file exceeds GitHub 100 MiB limit'})

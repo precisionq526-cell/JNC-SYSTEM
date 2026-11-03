@@ -5,7 +5,8 @@ import ts from 'typescript'
 
 const transpile = file => ts.transpileModule(fs.readFileSync(file, 'utf8'), { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText
 const url = code => 'data:text/javascript;base64,' + Buffer.from(code).toString('base64')
-const optionsUrl = url(transpile('src/lib/kiosk/print-options.ts'))
+const layoutUrl = url(transpile('src/lib/printing/page-layout.ts'))
+const optionsUrl = url(transpile('src/lib/kiosk/print-options.ts').replace("'@/lib/printing/page-layout'", JSON.stringify(layoutUrl)))
 const { buildPrintPlan, printerPaperKind, imagePrintDimensions, paperPreviewLayout, PAPER_POINTS } = await import(url(transpile('src/lib/printing/print-plan.ts').replace("'@/lib/kiosk/print-options'", JSON.stringify(optionsUrl))))
 const options = { 'Paper Size': 'A4', Copies: 2, 'Print Color': 'B&W', 'Back to back': 'Yes', 'Pages to print': '2-4,6,8' }
 
@@ -42,7 +43,12 @@ test('printer paper is matched by physical dimensions, including long bond and r
   assert.equal(printerPaperKind('Long', driver), 257)
   assert.equal(printerPaperKind('Legal', driver), 5)
   assert.throws(() => printerPaperKind('Long', driver.filter(row => row.kind !== 257)), /does not offer Long/)
-  assert.throws(() => printerPaperKind('A4', []), /does not offer/)
+})
+test('missing driver telemetry uses standard Windows paper sizes while explicit incompatibility is rejected', () => {
+  assert.equal(printerPaperKind('A4', []), 9)
+  assert.equal(printerPaperKind('Long', []), 14)
+  assert.equal(printerPaperKind('Legal', []), 5)
+  assert.throws(() => printerPaperKind('A4', [{kind:1,width:850,height:1100}]), /does not offer/)
 })
 test('saved photo sizes use physical inches and preserve the image aspect ratio', () => {
   assert.deepEqual(imagePrintDimensions(600,600,595,842,'2x2'), { width:144, height:144 })

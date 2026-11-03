@@ -1,6 +1,7 @@
 'use client'
 import { useState } from 'react'
-import { getAdminServiceConfigurationAction, saveAdminServiceConfigurationAction } from '@/lib/actions/admin-data'
+import { getAdminServiceConfigurationAction } from '@/lib/admin/read-client'
+import { saveAdminServiceConfigurationAction } from '@/lib/actions/admin-data'
 import { useAdminData } from '@/components/admin/use-admin-data'
 import DataStatus from '@/components/admin/data-status'
 import { money } from '@/lib/admin/display'

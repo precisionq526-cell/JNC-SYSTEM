@@ -4,7 +4,8 @@ import fs from 'node:fs'
 import ts from 'typescript'
 
 const source = fs.readFileSync('src/lib/kiosk/print-options.ts', 'utf8')
-const code = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText
+const layoutUrl = 'data:text/javascript;base64,' + Buffer.from(ts.transpileModule(fs.readFileSync('src/lib/printing/page-layout.ts', 'utf8'), { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText).toString('base64')
+const code = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText.replace("'@/lib/printing/page-layout'", JSON.stringify(layoutUrl))
 const { parsePrintPages, validatePrintOptions, restoreConfiguredOptions } = await import('data:text/javascript;base64,' + Buffer.from(code).toString('base64'))
 
 test('page selections accept All and deduplicate ascending comma ranges', () => {

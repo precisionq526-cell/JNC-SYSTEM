@@ -6,11 +6,12 @@ import type { PDFDocumentProxy, RenderTask } from 'pdfjs-dist'
 import type { PdfLayout, PdfLayoutEdit } from '@/lib/editor/pdf-layout-types'
 import { ExpandedPreview } from '@/components/order-flow/expanded-preview'
 import styles from './editor-shell.module.css'
+import { prepareOrderForm, resolveFileResponse } from '@/lib/kiosk/cloud-transfer'
 
 async function requestPdf(file: File, action: 'inspect' | 'save', edits: PdfLayoutEdit[] = [], signal?: AbortSignal) {
   const form = new FormData(); form.append('file', file); form.append('action', action)
   if (action === 'save') form.append('edits', JSON.stringify(edits))
-  const response = await fetch('/api/files/pdf-edit', { method: 'POST', body: form, signal })
+  const response = await resolveFileResponse(await fetch('/api/files/pdf-edit', { method: 'POST', body: await prepareOrderForm(form), signal }))
   if (!response.ok) { const result = await response.json().catch(() => null); throw new Error(result?.error || 'The PDF could not be edited. Your original file is kept.') }
   return response
 }

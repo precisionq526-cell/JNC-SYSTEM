@@ -1,7 +1,7 @@
 'use client'
 import Link from 'next/link'
 import {useCallback,useState} from 'react'
-import {getDailyOperationsReportAction} from '@/lib/actions/sop-reports'
+import {getDailyOperationsReportAction} from '@/lib/admin/read-client'
 import {useAdminData} from '@/components/admin/use-admin-data'
 import DataStatus from '@/components/admin/data-status'
 import {exportCsv,money,timestamp} from '@/lib/admin/display'

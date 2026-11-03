@@ -55,10 +55,10 @@ test('actual pages distinguish black text, colored accents and color images',asy
 test('page ranges and grayscale affect the actual quote, not just the preview',async()=>{
   const a=await analyzePrintFiles([file],{...options,'Pages to print':'2-3','Print Color':'B&W'});assert.deepEqual(a.pages.map(p=>[p.page,p.category]),[[2,'bw'],[3,'bw']]);assert.equal(quotePages(a.pages,options,false).total,12)
 })
-test('student coverage thresholds, paper rates, copies and finishing match the SOP',()=>{
+test('standard paper rates, copies and finishing are preserved and student requests cannot discount a quote',()=>{
   const pages=[{fileIndex:0,page:1,category:'bw',textCoverage:.4999,imageCoverage:0},{fileIndex:0,page:2,category:'accents',textCoverage:.5,imageCoverage:0},{fileIndex:0,page:3,category:'images',textCoverage:0,imageCoverage:.4999},{fileIndex:0,page:4,category:'images',textCoverage:0,imageCoverage:.5}]
   const q=quotePages(pages,{...options,'Paper Size':'Legal',Finishing:'Stapling'},true,{...SOP_PRICING,finishing:{Stapling:7}})
-  assert.deepEqual(q.pages.map(p=>p.discount),[1,.5,2,1]);assert.equal(q.total,(4+5+15+15)*2-4.5*2+7)
+  assert.deepEqual(q.pages.map(p=>p.discount),[0,0,0,0]);assert.equal(q.student,false);assert.equal(q.discount,0);assert.equal(q.total,(4+5+15+15)*2+7)
   assert.throws(()=>quotePages(pages,{...options,Finishing:'Unpriced'},false),/not been priced/)
   assert.throws(()=>quotePages(pages,{...options,Finishing:'Stapling,Stapling'},false,{...SOP_PRICING,finishing:{Stapling:7}}),/once/)
 })
@@ -131,9 +131,10 @@ test('offline files survive a retry and reconnect sync commits once without a ph
   cacheValue('sop-contract',3);cacheValue('sop-settings',{policy,pricing:SOP_PRICING,configured:true,offline:false});cacheValue('catalog:printing',{service,options:[]})
   const selected={'Paper Size':'A4',Copies:1,'Pages to print':'All','Print Color':'B&W'},analysis=await analyzePrintFiles([file],selected),quote={version:1,id:randomUUID(),fingerprint:filesFingerprint(analysis.hashes,selected,false),expiresAt:new Date(Date.now()+1800000).toISOString(),...quotePages(analysis.pages,selected,false)},id=randomUUID()
   localDatabase().prepare('INSERT INTO quotes VALUES(?,?,?)').run(quote.id,JSON.stringify({quote,hashes:analysis.hashes,options:selected}),quote.expiresAt)
-  const meta={submissionKey:id,quoteId:quote.id,source:'online',serviceId:service.id,serviceSlug:'printing',serviceOptions:{...selected,'Transaction Type':'walk-in'},payment:{method:'cash'},totalPrice:0},form=new FormData();form.append('files',file)
+  const meta={submissionKey:id,quoteId:quote.id,source:'online',customerName:'Recovery fixture',customerEmail:'customer@example.test',customerPhone:'09123456789',serviceId:service.id,serviceSlug:'printing',serviceOptions:{...selected,'Transaction Type':'walk-in'},payment:{method:'cash'},totalPrice:0},form=new FormData();form.append('files',file)
   const {bufferSubmission,readBufferedOrder}=await load('src/lib/sop/offline-buffer.ts'),local=await bufferSubmission(form,meta),retry=await bufferSubmission(form,meta)
   assert.equal(local.order_number,retry.order_number);assert.equal(local.total_price,9);assert.deepEqual(await fs.readFile(local.order_files[0].local_path),bytes)
+  assert.equal(ticketIsHeld(local),false);assert.ok(local.ticket_released_at);assert.equal(local.is_paid,false)
   const {runSopMaintenance}=await load('src/lib/sop/maintenance.ts');cloud.online=true
   await runSopMaintenance();assert.equal(cloud.orders.size,1);assert.match(readBufferedOrder(id).offlineError,/Response lost/)
   await runSopMaintenance();assert.equal(cloud.orders.size,1);assert.equal(cloud.files.size,1);assert.equal(cloud.commits,2);assert.equal(localDatabase().prepare('SELECT pending FROM local_orders WHERE id=?').get(id).pending,0)
@@ -141,18 +142,41 @@ test('offline files survive a retry and reconnect sync commits once without a ph
   const previousAccount={name:process.env.PAYMENT_GCASH_NAME,number:process.env.PAYMENT_GCASH_NUMBER}
   try{
     process.env.PAYMENT_GCASH_NAME='Isolated fixture';process.env.PAYMENT_GCASH_NUMBER='09123456789';cloud.online=false
-    const walletId=randomUUID(),studentQuote={...quote,id:randomUUID(),fingerprint:filesFingerprint(analysis.hashes,selected,true),...quotePages(analysis.pages,selected,true)}
+    const walletId=randomUUID(),studentQuote={...quote,id:randomUUID(),fingerprint:filesFingerprint(analysis.hashes,selected,false),...quotePages(analysis.pages,selected,true)}
     localDatabase().prepare('INSERT INTO quotes VALUES(?,?,?)').run(studentQuote.id,JSON.stringify({quote:studentQuote,hashes:analysis.hashes,options:selected}),studentQuote.expiresAt)
-    const image=await sharp({create:{width:20,height:20,channels:3,background:'#fff'}}).png().toBuffer(),walletForm=new FormData();walletForm.append('files',file);walletForm.append('paymentReceipt',new File([image],'receipt.png',{type:'image/png'}));walletForm.append('studentProof',new File([image],'student.png',{type:'image/png'}))
+    const image=await sharp({create:{width:20,height:20,channels:3,background:'#fff'}}).png().toBuffer(),walletForm=new FormData();walletForm.append('files',file);walletForm.append('paymentReceipt',new File([image],'receipt.png',{type:'image/png'}))
     const wallet=await bufferSubmission(walletForm,{...meta,submissionKey:walletId,quoteId:studentQuote.id,payment:{method:'gcash',reference:'FIXTURE123456'}})
     const {readPaymentNotes}=await load('src/lib/kiosk/payment.ts'),record=readPaymentNotes(wallet.customer_notes)
     assert.equal(record.method,'gcash');assert.match(record.receiptPath,/\/payment\/[a-f0-9]{64}\.png$/);assert.equal(ticketIsHeld(wallet),true)
-    assert.ok(wallet.proofHashes.payment);assert.ok(wallet.proofHashes.student)
+    assert.ok(wallet.proofHashes.payment);assert.equal(wallet.proofHashes.student,undefined);assert.equal(wallet.student_proof,null)
     cloud.online=true;await runSopMaintenance()
-    assert.equal(cloud.orders.size,2);assert.equal(cloud.files.size,4);assert.equal(readPaymentNotes(cloud.orders.get(walletId).customer_notes).receiptPath,record.receiptPath)
-    assert.deepEqual(cloud.files.get(record.receiptPath),image);assert.deepEqual(cloud.files.get(wallet.student_proof.path),image)
+    assert.equal(cloud.orders.size,2);assert.equal(cloud.files.size,3);assert.equal(readPaymentNotes(cloud.orders.get(walletId).customer_notes).receiptPath,record.receiptPath)
+    assert.deepEqual(cloud.files.get(record.receiptPath),image)
   }finally{
     if(previousAccount.name===undefined)delete process.env.PAYMENT_GCASH_NAME;else process.env.PAYMENT_GCASH_NAME=previousAccount.name
     if(previousAccount.number===undefined)delete process.env.PAYMENT_GCASH_NUMBER;else process.env.PAYMENT_GCASH_NUMBER=previousAccount.number
   }
+  const pickup=new Date(Date.now()+86400000);pickup.setUTCHours(2,0,0,0);if(pickup.getUTCDay()===0)pickup.setUTCDate(pickup.getUTCDate()+1)
+  const scheduled=await bufferSubmission(form,{...meta,submissionKey:randomUUID(),serviceOptions:{...meta.serviceOptions,'Transaction Type':'schedule','Pickup At':pickup.toISOString()}})
+  assert.equal(ticketIsHeld(scheduled),true);assert.equal(scheduled.ticket_released_at,null);assert.equal(scheduled.is_paid,false)
+  assert.ok(Date.parse(scheduled.payment_expires_at)>Date.now());assert.equal(scheduled.payment_method,'cash')
+})
+
+test('the server quote ignores a forged student request and keeps the stored standard rates',async()=>{
+  const form=new FormData();form.set('student','yes');form.set('options',JSON.stringify({'Paper Size':'A4',Copies:1,'Print Color':'B&W','Pages to print':'All'}));form.append('files',file)
+  const {getPrintQuoteAction}=await load('src/lib/actions/print-quote.ts')
+  const result=await getPrintQuoteAction(form)
+  assert.equal(result.ok,true,result.error)
+  assert.equal(result.quote.student,false);assert.equal(result.quote.discount,0)
+  assert.equal(result.quote.total,9);assert.ok(result.quote.pages.every(page=>page.rate===3&&page.discount===0))
+})
+
+test('the retired policy/pricing action cannot overwrite stored rates',async()=>{
+  const source=await fs.readFile('src/lib/actions/sop-operations.ts','utf8')
+  const fake=url(`export const requireAdmin=async()=>({ok:true,userId:'fixture-admin'})`)
+  const actionCode=ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}}).outputText
+  const action=actionCode.match(/export async function saveSopSettingsAction\([^]*?\n}/)[0]
+  const settingsModule=await import(url(`import {requireAdmin} from ${JSON.stringify(fake)};${action}`))
+  const result=await settingsModule.saveSopSettingsAction({pricing:{rates:{A4:{bw:1}}}})
+  assert.equal(result.ok,false);assert.match(result.error,/prices are fixed/)
 })

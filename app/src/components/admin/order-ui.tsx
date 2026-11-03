@@ -1,19 +1,19 @@
 'use client'
 
 import Link from 'next/link'
-import { useState } from 'react'
-import { BarChart3, CalendarDays, CheckCircle2, Clock3, Cog, FileText, Printer, X } from 'lucide-react'
-import toast from 'react-hot-toast'
-import { updateOrderStatusAction } from '@/lib/actions/submit-order'
+import { BarChart3, CalendarDays, CheckCircle2, Clock3, Cog, FileText, Printer } from 'lucide-react'
+
+
 import { timestamp } from '@/lib/admin/display'
 import type { Order, OrderStatus } from '@/lib/types/database'
 import type { GGCMetrics } from '@/lib/queue/ggc-model'
-import AdminDialog from './admin-dialog'
+
 import {type PaymentRecord} from '@/lib/kiosk/payment'
 import {ticketIsHeld as awaitingOnlinePayment} from '@/lib/sop/workflow'
+import { CompletePrintButton } from './complete-print-button'
 
 export const STATUS_LABELS: Record<OrderStatus, string> = {
-  pending: 'Pending', queued: 'In queue', processing: 'Printing', finishing:'Finishing', completed: 'Ready for pickup', collected:'Collected', cancelled: 'Cancelled', failed: 'Failed',
+  pending: 'Pending', queued: 'In queue', processing: 'Printing', finishing:'Output check / finishing', completed: 'Ready for pickup', collected:'Collected', cancelled: 'Cancelled', failed: 'Failed',
 }
 
 export function StatusBadge({ status, history = false }: { status: OrderStatus; history?: boolean }) {
@@ -47,30 +47,15 @@ export function OrderTimeline({ order, estimate }: { order: Pick<Order, 'created
   </div>
 }
 
-export function OrderProgressAction({ order, refresh, disabled = false }: { order: Pick<Order, 'id' | 'order_number' | 'status'> & PaymentRecord; refresh: () => Promise<void>; disabled?: boolean }) {
-  const [confirm, setConfirm] = useState(false)
-  const [busy, setBusy] = useState(false)
-  const finish = async () => {
-    setBusy(true)
-    try {
-      const result = await updateOrderStatusAction(order.id, order.status==='processing'?'finishing':'completed')
-      if (!result.ok) { toast.error(result.error || 'Order could not be updated.'); return }
-      toast.success(order.status==='processing'?'Moved to finishing.':'Order marked ready for pickup.'); setConfirm(false); await refresh()
-      if (result.warning) toast.error(result.warning)
-    } catch { toast.error('Could not confirm the update. Refresh before retrying.') }
-    finally { setBusy(false) }
-  }
-  const completed = order.status === 'completed'
-  if(awaitingOnlinePayment(order))return <Link className="ref-stage-action" href={'/admin/orders/'+order.id+'#payment-review'}><Clock3 size={21}/>Review request</Link>
-  return <>
-    {order.status === 'processing' || order.status==='finishing' ? <button className="ref-stage-action" disabled={disabled || busy} onClick={() => setConfirm(true)}><Printer size={21} />{order.status==='processing'?'Move to finishing':'Mark for pickup'}</button>
-      : <Link className="ref-stage-action" href={'/admin/orders/' + order.id}>{completed ? <CheckCircle2 size={21} /> : <Printer size={21} />}{completed ? 'View completed order' : 'Confirm print'}</Link>}
-    {confirm && <AdminDialog onClose={() => setConfirm(false)} busy={busy} titleId={`finish-${order.id}`}>
-        <button aria-label="Close confirmation" className="ref-modal-close" disabled={busy} onClick={() => setConfirm(false)}><X size={20} /></button>
-        <h2 id={`finish-${order.id}`}>{order.status==='processing'?'Move to finishing?':'Ready for pickup?'}</h2><p>{order.status==='processing'?'Confirm printing is complete. Continue with finishing and quality checks for ':'Confirm printing, finishing, and quality checks are complete for '}<b>{order.order_number}</b>.</p>
-        <div className="ref-modal-actions"><button data-dialog-autofocus="" className="button button-outline" disabled={busy} onClick={() => setConfirm(false)}>Keep processing</button><button className="button button-primary" disabled={busy || disabled} onClick={() => void finish()}>{busy ? 'Saving…' : order.status==='processing'?'Confirm finishing':'Confirm ready'}</button></div>
-    </AdminDialog>}
-  </>
+export function OrderProgressAction({ order, refresh, disabled }: { order: Pick<Order, 'id' | 'order_number' | 'status'> & PaymentRecord & { services?: { slug: string } | null }; refresh: () => Promise<void>; disabled?: boolean }) {
+  const held = awaitingOnlinePayment(order)
+  const terminal = ['completed','collected'].includes(order.status)
+  const serving = order.status === 'processing' || order.status === 'finishing'
+  const printService = !order.services || ['printing','id-picture'].includes(order.services.slug)
+  return <div>{['completed','collected'].includes(order.status)&&<p className="ref-completion-badge"><CheckCircle2 size={17}/>Marked complete</p>}<Link className="ref-stage-action" href={'/admin/orders/' + order.id + (['completed','collected'].includes(order.status) ? '/completed#completed-order' : held ? '#payment-review' : serving ? '#print-status' : '#print-preview')}>
+    {terminal ? <CheckCircle2 size={21} /> : <Printer size={21} />}
+    {terminal ? 'View completed order' : held ? 'Review request' : serving ? 'View printing status' : 'View order status'}
+  </Link>{serving && printService && !held && <CompletePrintButton orderId={order.id} onCompleted={refresh} disabled={disabled} />}</div>
 }
 
 export function EmptyOrders({ children = 'No orders in this stage.' }: { children?: React.ReactNode }) {

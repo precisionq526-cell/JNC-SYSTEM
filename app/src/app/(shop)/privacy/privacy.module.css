@@ -1,0 +1,74 @@
+.page {
+  max-width: 960px;
+}
+
+.policy {
+  padding: clamp(24px, 4vw, 48px);
+  border: 1px solid #e5e1db;
+  border-radius: 22px;
+  background: #fff;
+  color: #243247;
+  font-size: 14px;
+  line-height: 1.85;
+}
+
+.policy h1 {
+  margin: 8px 0;
+  color: #15263f;
+  font-size: clamp(30px, 5vw, 44px);
+  font-weight: 700;
+  line-height: 1.2;
+}
+
+.eyebrow {
+  color: #8c161a;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.updated {
+  margin-bottom: 24px;
+  color: #667080;
+  font-size: 12px;
+}
+
+.policy section {
+  margin-top: 30px;
+}
+
+.policy h2 {
+  margin-bottom: 10px;
+  color: #15263f;
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.policy p + p {
+  margin-top: 12px;
+}
+
+.policy a:not(:global(.button)) {
+  color: #8c161a;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  overflow-wrap: anywhere;
+}
+
+.policy code {
+  border-radius: 4px;
+  background: #f4f3ef;
+  padding: 2px 5px;
+  font-size: 13px;
+}
+
+.policy > a:last-child {
+  margin-top: 30px;
+}
+
+@media (max-width: 600px) {
+  .policy {
+    border-radius: 16px;
+    padding: 24px 18px;
+  }
+}

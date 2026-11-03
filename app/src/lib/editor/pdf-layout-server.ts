@@ -82,6 +82,14 @@ async function replacementFont(span: SourceSpan, edit: PdfLayoutEdit) {
   if (family) {
     try { return { font: new mupdf.Font(family[1], new Uint8Array(await fs.readFile(path.join(process.env.WINDIR || 'C:\\Windows', 'Fonts', family[2][(bold ? 1 : 0) + (italic ? 2 : 0)])))), owned: true } } catch { /* Embedded font is used only if it supports every replacement glyph. */ }
   }
+  // Vercel has no Windows font directory. The bundled PDF.js fonts provide
+  // the standard families without shipping proprietary Microsoft fonts.
+  const standard = /arial(?!narrow)|helvetica/.test(name) ? 'LiberationSans-' + (bold ? italic ? 'BoldItalic' : 'Bold' : italic ? 'Italic' : 'Regular') + '.ttf'
+    : /times/.test(name) ? 'FoxitSerif' + (bold ? italic ? 'BoldItalic' : 'Bold' : italic ? 'Italic' : '') + '.pfb'
+    : /courier|cour/.test(name) ? 'FoxitFixed' + (bold ? italic ? 'BoldItalic' : 'Bold' : italic ? 'Italic' : '') + '.pfb' : null
+  if (standard) {
+    try { return { font: new mupdf.Font('Standard replacement', new Uint8Array(await fs.readFile(path.join(process.cwd(), 'node_modules', 'pdfjs-dist', 'standard_fonts', standard)))), owned: true } } catch { /* Retain the embedded font when no compatible font is available. */ }
+  }
   if (bold !== span.bold || italic !== span.italic) throw new Error('This embedded font has no matching style available. Keep its original style or edit the source document.')
   return { font: span.fontObject, owned: false }
 }

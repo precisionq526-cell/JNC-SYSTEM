@@ -7,29 +7,38 @@ import {intakeAvailability} from './policy'
 import {loadSopSettings} from './settings-server'
 import {filesFingerprint} from './quote-fingerprint'
 import {quotePages,type PrintQuote} from './pricing'
-import {encodePaymentNotes,paymentAccounts,paymentReceiptMatches,paymentReceiptError,validatePayment,type OrderPayment} from '@/lib/kiosk/payment'
+import {encodePaymentNotes,paymentReceiptMatches,validatePayment,type OrderPayment} from '@/lib/kiosk/payment'
+import { configuredWalletAccounts } from '@/lib/server/wallet-settings'
+import { contactError } from '@/lib/kiosk/contact'
 import {validatePrintOptions} from '@/lib/kiosk/print-options'
 import {validatePickupAt} from '@/lib/kiosk/pickup'
 import {pickupDeadline} from '@/lib/queue/scheduling'
 import type {SubmitOrderMeta} from '@/lib/actions/submit-order'
 import type {Service,ServiceOption,Order,OrderFile} from '@/lib/types/database'
+import { isCloudDeployment } from '@/lib/server/deployment'
 
 export type BufferedOrder = Order & {services:{name:string;slug:string};queue_entries:{queue_number:number}[];order_files:OrderFile[];offlineMeta?:SubmitOrderMeta;offlineError?:string;proofHashes?:{payment?:string;student?:string}}
 export function readBufferedOrder(id:string):BufferedOrder|null {
+  if (isCloudDeployment()) return null
   const row=localDatabase().prepare('SELECT payload FROM local_orders WHERE id=?').get(id)
   return row?JSON.parse(String(row.payload)):null
 }
 export function findBufferedNumber(number:string):BufferedOrder|null {
+  if (isCloudDeployment()) return null
   const row=localDatabase().prepare("SELECT payload FROM local_orders WHERE json_extract(payload,'$.order_number')=?").get(number)
   return row?JSON.parse(String(row.payload)):null
 }
 export function saveOrderMirror(order:BufferedOrder,cloudUpdatedAt:string|null,pending=false) {
+  if (isCloudDeployment()) return
   localDatabase().prepare('INSERT INTO local_orders VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,cloud_updated_at=excluded.cloud_updated_at,pending=excluded.pending,updated_at=excluded.updated_at WHERE local_orders.pending=0 OR excluded.pending=1')
     .run(order.id,JSON.stringify(order),cloudUpdatedAt,pending?1:0,new Date().toISOString())
 }
 export async function bufferSubmission(form:FormData,meta:SubmitOrderMeta):Promise<BufferedOrder> {
+  if (isCloudDeployment()) throw new Error('The order database is unavailable. Your files are kept in this browser; retry when it reconnects.')
   const existing=readBufferedOrder(meta.submissionKey)
   if(existing){if(existing.service_id!==meta.serviceId||existing.source!==meta.source)throw Error('Submission key belongs to another request.');return existing}
+  const invalidContact=contactError(meta.source,meta.customerName,meta.customerEmail,meta.customerPhone)
+  if(invalidContact)throw Error(invalidContact)
   if(cachedValue<number>('sop-contract')?.value!==3)throw Error('Reconnect this server before accepting offline requests.')
   const settings=await loadSopSettings(),available=intakeAvailability(settings.policy)
   if(!settings.configured || !available.accepting)throw Error(available.reason)
@@ -43,17 +52,18 @@ export async function bufferSubmission(form:FormData,meta:SubmitOrderMeta):Promi
   const quoteRow=typeof meta.quoteId==='string'?localDatabase().prepare('SELECT payload,expires_at FROM quotes WHERE id=?').get(meta.quoteId):null
   if(!quoteRow || Date.parse(String(quoteRow.expires_at))<Date.now())throw Error('Refresh the print quote before submitting.')
   const {quote,hashes}=JSON.parse(String(quoteRow.payload)) as {quote:PrintQuote;hashes:{name:string;hash:string;pageCount:number}[]}
+  if(quote.student || Number(quote.discount ?? 0)!==0 || quote.pages?.some(page=>page.discount!==0))throw Error('Student discounts are no longer available. Refresh the standard-price quote before placing this order.')
   const files=form.getAll('files') as File[]
   const actual=await Promise.all(files.map(async f=>({name:f.name,hash:createHash('sha256').update(Buffer.from(await f.arrayBuffer())).digest('hex')})))
   const pricingOptions=Object.fromEntries(Object.entries(options).filter(([key])=>!['Transaction Type','Pickup At','Pickup Date','Pickup Time'].includes(key)))
   if(filesFingerprint(actual,pricingOptions,quote.student)!==quote.fingerprint)throw Error('Files or options changed. Refresh the quote.')
   if(quotePages(quote.pages,pricingOptions,quote.student,settings.pricing).total!==quote.total)throw Error('The cached shop prices changed. Refresh the quote.')
-  const proof=form.get('paymentReceipt'),student=form.get('studentProof'),method=meta.payment?.method ?? 'cash'
-  const paymentError=validatePayment(method,meta.payment?.reference,proof instanceof File?proof:null,paymentAccounts(process.env))
+  const proof=form.get('paymentReceipt'),method=meta.payment?.method ?? 'cash'
+  if(form.get('studentProof'))throw Error('Student discounts and ID uploads are no longer accepted. Refresh the standard-price quote.')
+  const paymentError=validatePayment(method,meta.payment?.reference,proof instanceof File?proof:null,configuredWalletAccounts())
   if(paymentError)throw Error(paymentError)
   if(form.getAll('paymentReceipt').length>1 || form.getAll('studentProof').length>1)throw Error('Attach one proof per verification type.')
-  if(quote.student && paymentReceiptError(student instanceof File?student:null))throw Error('Attach a valid student ID proof, up to 10 MB.')
-  if(files.reduce((n,f)=>n+f.size,0)+(proof instanceof File?proof.size:0)+(student instanceof File?student.size:0)>200*1024*1024)throw Error('Files and proofs exceed 200 MB combined.')
+  if(files.reduce((n,f)=>n+f.size,0)+(proof instanceof File?proof.size:0)>200*1024*1024)throw Error('Files and proofs exceed 200 MB combined.')
   const id=meta.submissionKey,folder=path.join(runtimePath(),'buffer',id),now=new Date().toISOString()
   await fs.mkdir(folder,{recursive:true})
   const keep=async(file:File,name:string)=>{
@@ -64,8 +74,7 @@ export async function bufferSubmission(form:FormData,meta:SubmitOrderMeta):Promi
   const payment:OrderPayment={method,status:method==='cash'?'unpaid':'pending-verification'}
   const proofHashes:{payment?:string;student?:string}={}
   if(proof instanceof File){const bytes=Buffer.from(await proof.arrayBuffer());if(!paymentReceiptMatches(bytes,proof.type))throw Error('Receipt content does not match its file type.');await keep(proof,'payment-proof');proofHashes.payment=createHash('sha256').update(bytes).digest('hex');const extension=({'application/pdf':'pdf','image/png':'png','image/jpeg':'jpg','image/webp':'webp'} as Record<string,string>)[proof.type];Object.assign(payment,{reference:meta.payment?.reference?.trim(),receiptPath:id+'/payment/'+proofHashes.payment+'.'+extension,receiptName:proof.name.slice(0,255),receiptType:proof.type})}
-  let studentProof:SubmitOrderMeta['studentProof']
-  if(quote.student && student instanceof File){const bytes=Buffer.from(await student.arrayBuffer());if(!paymentReceiptMatches(bytes,student.type))throw Error('Student proof does not match its file type.');await keep(student,'student-proof');proofHashes.student=createHash('sha256').update(bytes).digest('hex');studentProof={path:id+'/student/'+proofHashes.student,name:student.name.slice(0,255),type:student.type}}
+  const studentProof=undefined
   const rows:OrderFile[]=[]
   for(const [index,file]of files.entries()){
     const safe=file.name.replace(/[^a-zA-Z0-9._-]/g,'_').slice(0,100),name=index+'_'+hashes[index].hash+'_'+safe,local=await keep(file,name)

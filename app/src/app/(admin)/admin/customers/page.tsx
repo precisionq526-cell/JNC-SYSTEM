@@ -2,7 +2,7 @@
 
 import { useAdminData } from '@/components/admin/use-admin-data'
 import DataStatus from '@/components/admin/data-status'
-import { getAdminProfilesAction } from '@/lib/actions/admin-data'
+import { getAdminProfilesAction } from '@/lib/admin/read-client'
 
 export default function CustomersPage() {
   const state = useAdminData(getAdminProfilesAction)

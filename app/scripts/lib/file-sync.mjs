@@ -27,6 +27,26 @@ export async function verifiedLocalFile(root, candidate, file) {
     return true
   } catch { return false }
 }
+export async function syncPreparedPdf(client, root, file, dryRun=false) {
+  const ref=file.metadata?.preparedPdf
+  if(!ref)return
+  if(ref.bucket!=='order-derived' || !/^print\/[a-f0-9-]{36}\/\d+-[a-f0-9]{64}\.pdf$/.test(ref.path)
+    || !/^[a-f0-9]{64}$/.test(ref.sha256) || ref.sourceSha256!==file.metadata.sha256)throw Error('Invalid quoted PDF reference')
+  const target=path.join(root,'prepared-pdfs',ref.sha256+'.pdf')
+  try {
+    const resolved=await fs.realpath(target)
+    if(withinRoot(await fs.realpath(root),resolved) && createHash('sha256').update(await fs.readFile(resolved)).digest('hex')===ref.sha256)return
+  } catch { /* Download a missing or damaged derived PDF. */ }
+  if(dryRun)throw Error('Quoted PDF download required for file '+file.id)
+  const result=await client.storage.from(ref.bucket).download(ref.path)
+  if(result.error || !result.data)throw Error('Quoted PDF unavailable for file '+file.id)
+  const bytes=Buffer.from(await result.data.arrayBuffer())
+  if(createHash('sha256').update(bytes).digest('hex')!==ref.sha256)throw Error('Quoted PDF checksum mismatch')
+  await fs.mkdir(path.dirname(target),{recursive:true})
+  if(!withinRoot(await fs.realpath(root),await fs.realpath(path.dirname(target))))throw Error('Quoted PDF directory points outside kiosk storage')
+  const temporary=target+'.part-'+randomUUID()
+  try {await fs.writeFile(temporary,bytes,{flag:'wx'});await fs.rename(temporary,target)}finally{await fs.rm(temporary,{force:true})}
+}
 export async function syncOrderFiles(client, root, order, {dryRun=false}={}) {
   const result = { orderId:order.id, files:0, available:0, downloaded:0, missing:0, errors:[], synced:false }
   const files = order.order_files ?? []
@@ -67,6 +87,7 @@ export async function syncOrderFiles(client, root, order, {dryRun=false}={}) {
         confirmedPath = target
         result.downloaded++
       }
+      await syncPreparedPdf(client,root,file,dryRun)
       result.available++
       if (!dryRun && (!file.is_downloaded || file.local_path !== confirmedPath)) {
         const saved = await client.from('order_files').update({is_downloaded:true,local_path:confirmedPath,

@@ -12,17 +12,24 @@ import { isUuid } from '@/lib/utils/uuid'
 import { getFileEditorKind } from '@/lib/editor/file-types'
 import { firstRelation } from '@/lib/supabase/relations'
 import { validatePrintOptions } from '@/lib/kiosk/print-options'
-import { recordedPaymentMethod, encodePaymentNotes, paymentAccounts, paymentReceiptMatches, validatePayment, type OrderPayment, type PaymentMethod } from '@/lib/kiosk/payment'
+import { recordedPaymentMethod, encodePaymentNotes, paymentReceiptMatches, validatePayment, type OrderPayment, type PaymentMethod } from '@/lib/kiosk/payment'
+import { onlineWalletAccounts } from '@/lib/server/wallet-settings'
+import { contactError } from '@/lib/kiosk/contact'
 import { validatePickupAt } from '@/lib/kiosk/pickup'
-import { localDatabase } from '@/lib/sop/local-store'
+import { readPrintQuote } from '@/lib/server/order-store'
+import { resolveUploadForm } from '@/lib/server/cloud-files'
+import { isCloudDeployment } from '@/lib/server/deployment'
+import { ticketSigningKey } from '@/lib/sop/pickup-token'
+import type { PreparedPdf } from '@/lib/printing/prepared-pdf'
 import { loadSopSettings } from '@/lib/sop/settings-server'
 import { intakeAvailability, requiresPrepayment } from '@/lib/sop/policy'
 import { filesFingerprint } from '@/lib/sop/quote-fingerprint'
 import { orderHoldReason, ticketIsHeld, type SopOrder } from '@/lib/sop/workflow'
 import { pickupToken } from '@/lib/sop/pickup-token'
 import type { PrintQuote } from '@/lib/sop/pricing'
-import { paymentReceiptError } from '@/lib/kiosk/payment'
 import {bufferSubmission,readBufferedOrder,findBufferedNumber} from '@/lib/sop/offline-buffer'
+import { queueReleasedTicket } from '@/lib/server/ticket-email'
+import type { EmailOrder } from '@/lib/kiosk/ticket-email'
 
 const BUCKET = 'order-files'
 const SETUP_ERROR = 'Apply 20261025_sop_operations.sql before accepting SOP orders. Your draft is kept.'
@@ -82,12 +89,19 @@ export async function getOrderReleaseAction(orderId:string):Promise<SubmitOrderR
   if(result.error || !result.data){const local=readBufferedOrder(orderId);if(local && (result.error || local.offlineMeta))return receiptResult({orderId:local.id,orderNumber:local.order_number,queueNumber:local.queue_entries[0].queue_number,totalPrice:local.total_price,createdAt:local.created_at,estimatedDurationMinutes:local.estimated_duration_minutes ?? 0,serviceName:local.services.name},local,true);return {ok:false,error:'Could not check your request. Keep this page open and retry.'}}
   const row=result.data,queue=firstRelation(row.queue_entries)
   if(!queue?.queue_number)return {ok:false,error:'Your request is recorded, but its queue entry is unavailable. Contact staff; do not submit another payment.'}
+  // Runs on the shop server for phones and PCs alike. Repeated polling is
+  // deduplicated by the persistent outbox and never waits for mail delivery.
+  try { queueReleasedTicket(row as EmailOrder) } catch { /* The recovery worker discovers released tickets. */ }
   return receiptResult({orderId:row.id,orderNumber:row.offline_ticket_number ?? row.order_number,queueNumber:queue.queue_number,totalPrice:Number(row.total_price),createdAt:row.created_at,
     estimatedDurationMinutes:row.estimated_duration_minutes,serviceName:firstRelation(row.services)?.name ?? 'Service unavailable'},row)
 }
 
 export async function submitOrderFormAction(formData: FormData): Promise<SubmitOrderResult> {
   if (!hasServiceRoleConfig()) return { ok: false, error: 'Database connection is not configured.' }
+  try {
+    if (isCloudDeployment()) ticketSigningKey()
+    formData = await resolveUploadForm(formData)
+  } catch (error) { return { ok: false, error: error instanceof Error ? error.message : 'Uploaded files could not be verified.' } }
   let meta: SubmitOrderMeta
   try {
     const raw = formData.get('meta')
@@ -96,6 +110,7 @@ export async function submitOrderFormAction(formData: FormData): Promise<SubmitO
     if (!meta || !isUuid(meta.submissionKey) || !isUuid(meta.serviceId) || !['online','kiosk'].includes(meta.source)
       || !meta.serviceOptions || typeof meta.serviceOptions !== 'object' || Array.isArray(meta.serviceOptions)) throw new Error()
   } catch { return { ok: false, error: 'Invalid order payload. Return to your files and try again.' } }
+  if (isCloudDeployment() && meta.source !== 'online') return { ok: false, error: 'Use the online ordering flow to submit this request.' }
   const cleanText = (value: unknown, max: number) => typeof value === 'string' ? value.trim().slice(0,max) : undefined
   meta.customerName = cleanText(meta.customerName,120)
   meta.customerEmail = cleanText(meta.customerEmail,254)
@@ -104,7 +119,8 @@ export async function submitOrderFormAction(formData: FormData): Promise<SubmitO
   // Quotes and proof paths are server-owned, never accepted from posted JSON.
   delete meta.pricingQuote; delete meta.studentProof
   Reflect.deleteProperty(meta,'offlineSubmittedAt');Reflect.deleteProperty(meta,'offlineTicketNumber')
-  if (meta.customerEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(meta.customerEmail)) return { ok:false,error:'Enter a valid email address.' }
+  const invalidContact = contactError(meta.source,meta.customerName,meta.customerEmail,meta.customerPhone)
+  if (invalidContact) return { ok:false,error:invalidContact }
   const files = formData.getAll('files')
   if (files.length > 20 || files.some(file => !(file instanceof File) || file.size < 1 || file.size > 200 * 1024 * 1024 || !getFileEditorKind(file.name))
     || files.reduce((sum, file) => sum + (file instanceof File ? file.size : 0), 0) > 200 * 1024 * 1024) {
@@ -125,6 +141,7 @@ export async function submitOrderFormAction(formData: FormData): Promise<SubmitO
     if (row.service_id !== meta.serviceId || row.source !== meta.source) return { ok:false,error:'This submission key belongs to a different order.' }
     const queue = firstRelation(row.queue_entries)
     if (!queue?.queue_number) return { ok:false,error:'The order is recorded but its queue entry is missing. Contact staff; do not submit a duplicate.' }
+    try { queueReleasedTicket(row as EmailOrder) } catch { /* Retry discovery from the persistent database. */ }
     return receiptResult({orderId:row.id,orderNumber:row.order_number,queueNumber:queue.queue_number,totalPrice:Number(row.total_price),createdAt:row.created_at,
       estimatedDurationMinutes:row.estimated_duration_minutes,serviceName:firstRelation(row.services)?.name ?? 'Service unavailable'},row)
   }
@@ -137,7 +154,7 @@ export async function submitOrderFormAction(formData: FormData): Promise<SubmitO
   if (!availability.accepting) return {ok:false,error:availability.reason}
   if (formData.getAll('paymentReceipt').length > 1 || proof && !(proof instanceof File)) return {ok:false,error:'Attach one payment receipt.'}
   const paymentMethod = meta.payment?.method ?? 'cash'
-  const paymentError = validatePayment(paymentMethod, meta.payment?.reference, proof instanceof File ? proof : null, paymentAccounts(process.env))
+  const paymentError = validatePayment(paymentMethod, meta.payment?.reference, proof instanceof File ? proof : null, await onlineWalletAccounts())
   if (paymentError) return {ok:false,error:paymentError}
   if (files.reduce((sum,file)=>sum+(file instanceof File ? file.size : 0),0) + (proof instanceof File ? proof.size : 0) > 200*1024*1024) return {ok:false,error:'Order files and the payment receipt must fit within 200 MB combined.'}
   const proofBytes = proof instanceof File ? Buffer.from(await proof.arrayBuffer()) : null
@@ -146,23 +163,28 @@ export async function submitOrderFormAction(formData: FormData): Promise<SubmitO
   const svc = await supabaseAdmin.from('services').select('id,slug,is_active').eq('id',meta.serviceId).eq('is_active',true).maybeSingle()
   if (svc.error || !svc.data) return { ok:false,error:'This service is unavailable. Return to the service list.' }
   let verifiedFiles: {name:string;hash:string;pageCount:number}[] = []
+  let prepared: Record<number, PreparedPdf> = {}
   if (svc.data.slug === 'printing') {
     if (!meta.quoteId || !isUuid(meta.quoteId)) return {ok:false,error:'Calculate the itemized print quote before submitting.'}
-    const stored = localDatabase().prepare('SELECT payload,expires_at FROM quotes WHERE id=?').get(meta.quoteId)
+    const stored = await readPrintQuote(meta.quoteId)
     if (!stored || Date.parse(String(stored.expires_at)) < Date.now()) return {ok:false,error:'The print quote expired. Refresh it before paying.'}
-    const {quote,hashes} = JSON.parse(String(stored.payload)) as {quote:PrintQuote;hashes:typeof verifiedFiles}
+    const savedQuote = JSON.parse(String(stored.payload)) as {quote:PrintQuote;hashes:typeof verifiedFiles;prepared?:Record<number,PreparedPdf>}
+    const {quote,hashes} = savedQuote
+    prepared = savedQuote.prepared ?? {}
+    if (quote.student || Number(quote.discount ?? 0) !== 0 || quote.pages?.some(page=>page.discount !== 0)) return {ok:false,error:'Student discounts are no longer available. Refresh the standard-price quote before placing this order.'}
     const actual = await Promise.all((files as File[]).map(async f=>({name:f.name,hash:createHash('sha256').update(Buffer.from(await f.arrayBuffer())).digest('hex')})))
     const pricingOptions = Object.fromEntries(Object.entries(meta.serviceOptions).filter(([key])=>!['Transaction Type','Pickup At','Pickup Date','Pickup Time'].includes(key)))
     if (filesFingerprint(actual,pricingOptions,quote.student)!==quote.fingerprint) return {ok:false,error:'Files or print choices changed. Refresh the quote before paying.'}
-    if (quote.student) {
-      const invalid = paymentReceiptError(studentProof instanceof File ? studentProof : null)
-      if (invalid) return {ok:false,error:'Student discount requires a PDF or image of a valid student ID, up to 10 MB.'}
-    } else if (studentProof) return {ok:false,error:'Select student verification before attaching an ID.'}
+    if (studentProof) return {ok:false,error:'Student discounts and ID uploads are no longer accepted. Refresh the standard-price quote.'}
     meta.pricingQuote=quote; meta.totalPrice=quote.total; verifiedFiles=hashes
   }
   if ((studentProof instanceof File ? studentProof.size : 0) + (proof instanceof File ? proof.size : 0) + files.reduce((sum,file)=>sum+(file instanceof File?file.size:0),0)>200*1024*1024) return {ok:false,error:'Print files and verification proofs must fit within 200 MB combined.'}
   const printError = validatePrintOptions(meta.serviceOptions)
   if (printError) return { ok: false, error: printError }
+  if (meta.serviceOptions['Page layout']) {
+    const layoutContract = await supabaseAdmin.rpc('print_workflow_version')
+    if (layoutContract.error || Number(layoutContract.data) < 1) return { ok: false, error: 'Print workflow setup is pending on the shop database. Your files and draft are kept.' }
+  }
   if (!files.length && !['id-picture','scanning'].includes(svc.data.slug)) return { ok:false,error:'At least one file is required.' }
   const pickupAt = pickupDeadline(meta.serviceOptions)
   const pickupError = meta.serviceOptions['Transaction Type'] === 'schedule' ? validatePickupAt(pickupAt,Date.now(),sop.policy) : null
@@ -211,7 +233,7 @@ export async function submitOrderFormAction(formData: FormData): Promise<SubmitO
       }
       records.push({file_name:file.name.slice(0,255),file_type:file.type || 'application/octet-stream',file_size:file.size,
         storage_bucket:BUCKET,storage_path:storagePath,asset_classification:getFileEditorKind(file.name) === 'image' ? 'image' : 'document',
-        metadata:{sha256,...(verifiedFiles[index]?{pageCount:verifiedFiles[index].pageCount}:{})}})
+        metadata:{sha256,...(verifiedFiles[index]?{pageCount:verifiedFiles[index].pageCount}:{}),...(prepared[index]?{preparedPdf:prepared[index]}:{})}})
     }
     const committed = await supabaseAdmin.rpc('commit_order_submission',{p_submission_key:meta.submissionKey,p_order_id:orderId,p_meta:meta,p_files:records})
     if (committed.error) throw new Error(committed.error.code === 'PGRST202' ? SETUP_ERROR : committed.error.message)
@@ -265,6 +287,11 @@ export async function updateOrderStatusAction(
     const payment=await supabaseAdmin.from('orders').select('*').eq('id',orderId).maybeSingle()
     if(payment.error || !payment.data)return {ok:false,error:'Could not verify payment. Retry before starting this request.'}
     if(ticketIsHeld(payment.data))return {ok:false,error:orderHoldReason(payment.data)!}
+  }
+  if(['processing','finishing','completed'].includes(status)) {
+    const kind=await supabaseAdmin.from('orders').select('services(slug)').eq('id',orderId).maybeSingle()
+    const slug=firstRelation(kind.data?.services)?.slug
+    if(kind.error || !slug || ['printing','id-picture'].includes(slug))return {ok:false,error:'Use Confirm Print. Printing and completion follow verified printer and finishing events.'}
   }
 
   const { error } = await supabaseAdmin.rpc('transition_queue_order', {

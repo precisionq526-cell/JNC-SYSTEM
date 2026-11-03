@@ -4,11 +4,14 @@ import { mkdtemp, readFile, rm, rmdir, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import JSZip from 'jszip'
+import { isCloudDeployment } from '@/lib/server/deployment'
+import { googleOfficePdf } from '@/lib/server/google-conversion'
 
 let queue: Promise<void> = Promise.resolve()
 let pending = 0
 
 export async function exportOfficePreview(file: File): Promise<Buffer> {
+  if (isCloudDeployment() || process.env.GOOGLE_OFFICE_CONVERSION === '1') return googleOfficePdf(file)
   if (process.platform !== 'win32') throw new Error('Office previews require the local Windows print server. Export this document to PDF to preview it here.')
   const extension = file.name.toLowerCase().split('.').pop()
   if (!['docx', 'xlsx', 'pptx'].includes(extension ?? '') || file.size < 1 || file.size > 200 * 1024 * 1024) throw new Error('Choose a DOCX, XLSX or PPTX document up to 200 MB.')

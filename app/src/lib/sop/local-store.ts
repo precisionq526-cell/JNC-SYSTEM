@@ -3,12 +3,14 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { randomBytes } from 'node:crypto'
+import { isCloudDeployment } from '@/lib/server/deployment'
 
 interface Statement { get(...values: unknown[]): Record<string, unknown> | undefined; all(...values: unknown[]): Record<string, unknown>[]; run(...values: unknown[]): { changes: number | bigint } }
 interface LocalDatabase { exec(sql: string): void; prepare(sql: string): Statement }
 const state = globalThis as typeof globalThis & { sopDatabase?: LocalDatabase }
 export function runtimePath() { return process.env.KIOSK_RUNTIME_PATH || path.join(process.env.KIOSK_LOCAL_PATH || 'C:\\KioskFiles', '.runtime') }
 export function localDatabase() {
+  if (isCloudDeployment()) throw new Error('Local recovery storage is available only on the shop PC.')
   if (state.sopDatabase) return state.sopDatabase
   const folder = runtimePath(); fs.mkdirSync(folder, { recursive: true })
   const db = new DatabaseSync(path.join(folder, 'sop.sqlite'))
@@ -20,9 +22,11 @@ export function localDatabase() {
   state.sopDatabase = db; return db
 }
 export function cacheValue(key: string, value: unknown) {
+  if (isCloudDeployment()) return
   localDatabase().prepare('INSERT INTO kv VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at').run(key, JSON.stringify(value), new Date().toISOString())
 }
 export function cachedValue<T>(key: string): { value: T; updatedAt: string } | null {
+  if (isCloudDeployment()) return null
   const row = localDatabase().prepare('SELECT value,updated_at FROM kv WHERE key=?').get(key)
   return row ? { value: JSON.parse(String(row.value)), updatedAt: String(row.updated_at) } : null
 }

@@ -1,0 +1,19 @@
+// Real completion component with synthetic data and a local mock endpoint only.
+import fs from 'node:fs/promises'
+import path from 'node:path'
+import http from 'node:http'
+import {createRequire} from 'node:module'
+const require=createRequire(import.meta.url),root=process.cwd(),folder=path.resolve('../tmp/complete-print-ui')
+await fs.mkdir(folder,{recursive:true})
+await fs.writeFile(path.join(folder,'loader.cjs'),`const ts=require(${JSON.stringify(require.resolve('typescript'))});module.exports=code=>ts.transpileModule(code,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.ESNext,jsx:ts.JsxEmit.ReactJSX}}).outputText`)
+await fs.writeFile(path.join(folder,'entry.jsx'),`import React,{useState}from'react';import{createRoot}from'react-dom/client';import{CompletePrintButton}from'@/components/admin/complete-print-button';function App(){const[done,setDone]=useState(false);return <main className="admin-shell"><h1>Print completion verification</h1><p>Synthetic order only. No real order or printer is changed.</p><div className="board"><section><h2>Printing / Finishing</h2>{!done&&<article><strong>TEST-ORDER</strong><p>A4 · Colored · All pages · 1 copy</p><CompletePrintButton orderId="00000000-0000-4000-8000-000000000001" onCompleted={async()=>setDone(true)}/></article>}</section><section><h2>Complete Orders</h2>{done?<article role="status">TEST-ORDER · Ready for pickup</article>:<p>No completed synthetic order.</p>}</section></div></main>};createRoot(document.getElementById('root')).render(<App/>);`)
+const webpack=require('next/dist/compiled/webpack/webpack')
+await new Promise((resolve,reject)=>webpack.webpack({mode:'production',context:root,target:'web',entry:path.join(folder,'entry.jsx'),output:{path:folder,filename:'bundle.js'},resolve:{extensions:['.tsx','.ts','.jsx','.js'],modules:[path.join(root,'node_modules'),'node_modules'],alias:{'@':path.join(root,'src')}},module:{rules:[{test:/\.[jt]sx?$/,exclude:/node_modules/,use:path.join(folder,'loader.cjs')}]},optimization:{minimize:false},performance:{hints:false}},(error,stats)=>error?reject(error):stats.hasErrors()?reject(Error(stats.toString({all:false,errors:true}))):resolve()))
+const css=(await fs.readFile('src/app/(admin)/admin/reference.css','utf8'))+'\nbody{font:16px Arial;background:#f2f3f5;margin:0}main{padding:28px;min-height:100vh}h1{font-size:26px}.board{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px;max-width:850px}section{background:white;border-radius:14px;padding:18px}h2{font-size:18px;color:#302571}article{padding:16px;background:#eaf0f8;border-radius:10px}.button{padding:10px;border-radius:8px;border:1px solid #ccc;cursor:pointer}.button:disabled{opacity:.45;cursor:default}.order-error{color:#a00}@media(max-width:600px){main{padding:14px}.board{grid-template-columns:1fr}}'
+http.createServer(async(req,res)=>{
+  const pathname=new URL(req.url,'http://127.0.0.1:60482').pathname
+  if(pathname==='/api/admin/print/complete'&&req.method==='POST'){let body='';for await(const chunk of req)body+=chunk;const value=JSON.parse(body);res.setHeader('content-type','application/json');return res.end(JSON.stringify({ok:value.confirmed===true&&value.orderId==='00000000-0000-4000-8000-000000000001',status:'completed',completedAt:new Date().toISOString()}))}
+  if(pathname==='/bundle.js'){res.setHeader('content-type','text/javascript');return res.end(await fs.readFile(path.join(folder,'bundle.js')))}
+  if(pathname==='/style.css'){res.setHeader('content-type','text/css');return res.end(css)}
+  res.setHeader('content-type','text/html');res.end('<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Print completion verification</title><link rel="stylesheet" href="/style.css"></head><body><div id="root"></div><script src="/bundle.js"></script></body></html>')
+}).listen(60482,'127.0.0.1',()=>console.log('Synthetic completion component: http://127.0.0.1:60482'))

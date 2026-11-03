@@ -14,7 +14,7 @@ import {
 } from '@/lib/kiosk/order-draft'
 import { saveStagedFiles, loadStagedFiles, type StagedFileChannel } from '@/lib/kiosk/staged-files'
 import { getServiceConfigurationAction } from '@/lib/actions/service-catalog'
-import { normalizeService, normalizeOption, restoreConfiguredOptions, validatePrintOptions } from '@/lib/kiosk/print-options'
+import { normalizeService, normalizeOption, restoreConfiguredOptions, validatePrintOptions, customerOptionVisible } from '@/lib/kiosk/print-options'
 import dynamic from 'next/dynamic'
 import { createEditedUpload, EDITABLE_UPLOAD_EXTENSIONS, getFileEditorKind } from '@/lib/editor/file-types'
 import { formatFileSize } from '@/lib/utils/format'
@@ -66,7 +66,7 @@ export function ServiceOrderClient({
         const result = await getServiceConfigurationAction(slug)
         if (!result.ok) { if (!ignore) { setService(null); setOptions([]); setLoadError(result.error) } return }
         const normalizedService = normalizeService(result.data.service)
-        const normalizedOptions = result.data.options.map(normalizeOption)
+        const normalizedOptions = result.data.options.map(normalizeOption).map(option => customerOptionVisible(option) ? option : { ...option, defaultValue: 'No' })
         if (!ignore) {
           setService(normalizedService)
           setOptions(normalizedOptions)
@@ -263,6 +263,7 @@ export function ServiceOrderClient({
           <div className="upload-panel bg-white shadow-sm">
             <h2 className="panel-heading"><UploadCloud size={20} /> Files to print</h2>
             <p className="upload-hint">PDF, Word, Excel, PowerPoint, images, or text · Up to 20 files and 200 MB total. Use Edit beside a file to change it before printing.</p>
+            <p className="upload-hint">Files may be uploaded to create previews and quotes before you submit an order. Cloud Office previews use Google conversion. <Link href="/privacy#google-conversion" className="underline underline-offset-4">Read our Privacy Policy</Link>.</p>
             
             <label className="upload-zone" onDragOver={e => e.preventDefault()} onDrop={e => { e.preventDefault(); void addFiles(Array.from(e.dataTransfer.files)) }}>
               <input 
@@ -326,7 +327,7 @@ export function ServiceOrderClient({
           <h2 className="panel-heading"><SlidersHorizontal size={19} /> Print options</h2><p className="panel-description">Choose how you’d like your documents printed.</p>
           
           <div className="service-options">
-            {options.length === 0 ? <p className="helper-note">No additional options.</p> : options.map(option => <PrintOptionField key={option.id} option={option} value={selectedOptions[option.name]} onChange={value => handleOptionChange(option.name, value)} prefix="service" />)}
+            {options.length === 0 ? <p className="helper-note">No additional options.</p> : options.filter(customerOptionVisible).map(option => <PrintOptionField key={option.id} option={option} value={selectedOptions[option.name]} onChange={value => handleOptionChange(option.name, value)} prefix="service" />)}
           </div>
 
           <div className="upload-reassurance"><Printer size={16} /><p>Check every page in the preview before placing your order.</p></div>

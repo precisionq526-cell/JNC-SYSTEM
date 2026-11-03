@@ -14,7 +14,7 @@ export default function OnlineOrderHomePage() {
     <ResumeRequest/>
     <section className="home-hero surface">
       <div className="home-copy">
-        <p className="eyebrow"><Printer size={15} /> Simple printing, clear status</p>
+        <p className="eyebrow"><Printer size={15} /> JNC System · Simple printing, clear status</p>
         <h1>Send your files. Pick them up when they’re ready.</h1>
         <p className="home-description">Upload your files in just a few taps and we’ll handle the rest. Preview your print order, follow its progress, and collect it at the shop when it’s ready.</p>
         <div className="home-actions">

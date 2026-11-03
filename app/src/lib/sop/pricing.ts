@@ -8,14 +8,14 @@ export interface PricingPolicy {
 export const SOP_PRICING: PricingPolicy = {
   rates: { Short: { bw: 3, accents: 4, images: 10 }, A4: { bw: 3, accents: 4, images: 12 }, Long: { bw: 4, accents: 5, images: 15 }, Legal: { bw: 4, accents: 5, images: 15 } },
   // No finishing prices are invented. An administrator must configure offered services.
-  finishing: {}, studentDiscounts: { textLow: 1, textHigh: 0.5, imageLow: 2, imageHigh: 1 },
+  finishing: {}, studentDiscounts: { textLow: 0, textHigh: 0, imageLow: 0, imageHigh: 0 },
 }
 export interface PrintQuote {
   version: 1; id: string; fingerprint: string; expiresAt: string; student: boolean
   paper: string; copies: number; pages: (AnalyzedPage & { rate: number; discount: number; amount: number })[]
   subtotal: number; discount: number; finishing: { name: string; amount: number }[]; total: number
 }
-export function quotePages(pages: AnalyzedPage[], options: Record<string, unknown>, student: boolean, policy: PricingPolicy = SOP_PRICING) {
+export function quotePages(pages: AnalyzedPage[], options: Record<string, unknown>, _student: boolean, policy: PricingPolicy = SOP_PRICING) {
   const paper = options['Paper Size'] === 'Letter' ? 'Short' : String(options['Paper Size'] ?? 'A4')
   if (!(paper in policy.rates)) throw new Error('Choose a supported paper size.')
   const copies = Number(options.Copies ?? 1)
@@ -24,8 +24,8 @@ export function quotePages(pages: AnalyzedPage[], options: Record<string, unknow
   const items = pages.map(page => {
     if (![page.textCoverage, page.imageCoverage].every(n => Number.isFinite(n) && n >= 0 && n <= 1)) throw new Error('Invalid page coverage.')
     const rate = policy.rates[paper as keyof PricingPolicy['rates']][page.category]
-    const discounts = policy.studentDiscounts
-    const deduction = !student ? 0 : page.category === 'images' ? (page.imageCoverage < 0.5 ? discounts.imageLow : discounts.imageHigh) : (page.textCoverage < 0.5 ? discounts.textLow : discounts.textHigh)
+    // Standard pricing applies even if an old client requests a discount.
+    const deduction = 0
     if (![rate, deduction].every(n => Number.isFinite(n) && n >= 0) || deduction > rate) throw new Error('Invalid rate or discount configuration.')
     return { ...page, rate, discount: deduction, amount: round((rate - deduction) * copies) }
   })
@@ -38,7 +38,7 @@ export function quotePages(pages: AnalyzedPage[], options: Record<string, unknow
   })
   const total=round(items.reduce((n, p) => n + p.amount, 0) + finishing.reduce((n, f) => n + f.amount, 0))
   if(total>999999)throw new Error('This order exceeds the supported amount. Split it into smaller requests.')
-  return { paper, copies, student, pages: items, subtotal: round(items.reduce((n, p) => n + p.rate * copies, 0)),
+  return { paper, copies, student: false, pages: items, subtotal: round(items.reduce((n, p) => n + p.rate * copies, 0)),
     discount: round(items.reduce((n, p) => n + p.discount * copies, 0)), finishing,
     total }
 }

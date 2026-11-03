@@ -4,7 +4,6 @@ import { createContext, useContext, useEffect, useState } from 'react'
 import { createClient } from '@/lib/supabase/client'
 import { User } from '@supabase/supabase-js'
 import { Profile } from '@/lib/types/database'
-import { Toaster } from 'react-hot-toast'
 import { usePathname } from 'next/navigation'
 
 interface AuthContextType {
@@ -91,18 +90,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   return (
     <AuthContext.Provider value={{ user, profile, loading, signOut }}>
-      <Toaster 
-        position="top-right"
-        toastOptions={{
-          className: 'glass-card text-white border-[hsl(220,15%,20%)]',
-          style: {
-            background: 'hsl(222, 40%, 15%)',
-            color: '#fff',
-            border: '1px solid hsl(220, 15%, 20%)',
-            backdropFilter: 'blur(10px)',
-          },
-        }}
-      />
       {children}
     </AuthContext.Provider>
   )

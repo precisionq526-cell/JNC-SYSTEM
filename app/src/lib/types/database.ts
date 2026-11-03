@@ -76,6 +76,8 @@ export interface KioskStation {
 }
 
 export interface Order {
+  confirmed_at?: string | null
+  history_archived_at?: string | null
   pricing_quote?: import('@/lib/sop/pricing').PrintQuote | null
   student_status?: 'none' | 'pending' | 'approved' | 'rejected'
   student_proof?: {path:string; name:string; type:string} | null

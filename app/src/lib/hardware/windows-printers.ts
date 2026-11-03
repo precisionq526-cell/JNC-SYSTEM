@@ -20,44 +20,139 @@ export interface ScannedPrinter {
 }
 
 export interface PrinterScanSnapshot {
+  spoolerRunning?: boolean
+  completionLoggingEnabled?: boolean
+  completionLoggingReadable?: boolean
   printers: ScannedPrinter[]
   virtualPrinters: ScannedPrinter[]
   scannedAt: string
   computerName: string
+  refreshing?: boolean
+  refreshError?: string
 }
 
 const execFileAsync = promisify(execFile)
+
+// Share one native scan across callers and keep navigation off the driver path.
+export function createScanCache<T>({ load, now = Date.now, freshMs = 15_000, retryMs = 10_000 }: {
+  load: () => Promise<T>; now?: () => number; freshMs?: number; retryMs?: number
+}) {
+  let value: T | null = null, savedAt = 0, attemptedAt = -Infinity
+  let active: Promise<T> | null = null, error: string | undefined
+  const refresh = (): Promise<T> => {
+    if (active) return active
+    attemptedAt = now()
+    active = load().then(result => { value = result; savedAt = now(); error = undefined; return result })
+      .catch(reason => { error = reason instanceof Error ? reason.message : 'Printer refresh failed.'; throw reason })
+      .finally(() => { active = null })
+    return active
+  }
+  return {
+    async read(force = false) {
+      if (force || value === null) return { value: await refresh(), refreshing: false, error: undefined }
+      if (now() - savedAt >= freshMs && now() - attemptedAt >= retryMs) void refresh().catch(() => {})
+      return { value, refreshing: active !== null, error }
+    },
+  }
+}
+
+// No per-printer driver capabilities, WMI enrichment or event-log reads on the
+// status path. Disconnected network drivers can make those calls very slow.
+const QUICK_SCAN = `
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+$spoolerRunning = (Get-Service Spooler -ErrorAction SilentlyContinue).Status -eq 'Running'
+try {
+  $installedPrinters = @(Get-Printer -ErrorAction Stop)
+  $native = $true
+} catch {
+  $native = $false
+  try { $installedPrinters = @(Get-CimInstance -ClassName Win32_Printer -OperationTimeoutSec 5 -ErrorAction Stop) } catch {
+    Add-Type -AssemblyName System.Drawing
+    $installedPrinters = @([System.Drawing.Printing.PrinterSettings]::InstalledPrinters | ForEach-Object { [pscustomobject]@{Name=$_} })
+  }
+}
+$rows = @($installedPrinters | ForEach-Object {
+  [pscustomobject]@{
+    Name=$_.Name; DriverName=$_.DriverName; PortName=$_.PortName
+    WindowsStatus=$(if($native){[string]$_.PrinterStatus}else{''})
+    VirtualQueue=(!$_.DriverName -and $_.Name -in @('Microsoft Print to PDF','Microsoft XPS Document Writer','Fax','OneNote (Desktop)'))
+    Default=($_.Default -eq $true); WorkOffline=($_.WorkOffline -eq $true)
+    PrinterStatus=$(if(!$native){$_.PrinterStatus}else{$null})
+    ExtendedPrinterStatus=$_.ExtendedPrinterStatus; DetectedErrorState=$_.DetectedErrorState
+  }
+})
+ConvertTo-Json -InputObject @{Printers=$rows;SpoolerRunning=$spoolerRunning} -Depth 5 -Compress
+`
+
+const SELECTED_CAPABILITIES = `
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+Add-Type -AssemblyName System.Drawing
+$settings = New-Object System.Drawing.Printing.PrinterSettings
+$settings.PrinterName = $env:JNC_CAPABILITY_PRINTER
+if(!$settings.IsValid) { throw 'Printer driver is unavailable' }
+$sizes = @($settings.PaperSizes | ForEach-Object { [pscustomobject]@{Name=$_.PaperName;Kind=$_.RawKind;Width=$_.Width;Height=$_.Height} })
+ConvertTo-Json -InputObject @{Name=$settings.PrinterName;SupportsDuplex=$settings.CanDuplex;SupportsColor=$settings.SupportsColor;PaperSizes=$sizes;PaperNames=@($sizes | ForEach-Object {$_.Name})} -Depth 5 -Compress
+`
 
 // Fixed, read-only commands: printer names are never interpolated into a shell command.
 const WINDOWS_SCAN = `
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
-$printerDetails = @(Get-CimInstance -ClassName Win32_Printer)
+try { $printerDetails = @(Get-CimInstance -ClassName Win32_Printer -ErrorAction Stop) } catch { $printerDetails = @() }
+$spoolerRunning = (Get-Service Spooler -ErrorAction SilentlyContinue).Status -eq 'Running'
 Add-Type -AssemblyName System.Drawing
-$rows = @(Get-Printer | ForEach-Object {
+try { $installedPrinters = @(Get-Printer -ErrorAction Stop);$nativePrinterScan=$true } catch {
+  $installedPrinters = $printerDetails;$nativePrinterScan=$false
+  if(!$installedPrinters.Count) {
+    # Windows 10 Home / restricted WMI: retain installed queue names, with
+    # unknown telemetry, instead of hiding every printer or inventing status.
+    $installedPrinters = @([System.Drawing.Printing.PrinterSettings]::InstalledPrinters | ForEach-Object { [pscustomobject]@{Name=$_} })
+  }
+}
+$rows = @($installedPrinters | ForEach-Object {
   $installedPrinter = $_
   $details = $printerDetails | Where-Object { $_.Name -eq $installedPrinter.Name } | Select-Object -First 1
-  $settings = New-Object System.Drawing.Printing.PrinterSettings
-  $settings.PrinterName = $installedPrinter.Name
+  $duplex=$null;$color=$null;$paperSizes=@()
+  try {
+    $settings = New-Object System.Drawing.Printing.PrinterSettings
+    $settings.PrinterName = $installedPrinter.Name
+    $duplex=$settings.CanDuplex;$color=$settings.SupportsColor
+    $paperSizes=@($settings.PaperSizes | ForEach-Object { [pscustomobject]@{Name=$_.PaperName;Kind=$_.RawKind;Width=$_.Width;Height=$_.Height} })
+  } catch { }
   [pscustomobject]@{
     Name = $installedPrinter.Name
-    WindowsStatus = [string]$installedPrinter.PrinterStatus
+    WindowsStatus = $(if($nativePrinterScan){[string]$installedPrinter.PrinterStatus}else{''})
     DriverName = $installedPrinter.DriverName
+    VirtualQueue = (!$nativePrinterScan -and !$installedPrinter.DriverName -and $installedPrinter.Name -in @('Microsoft Print to PDF','Microsoft XPS Document Writer','Fax','OneNote (Desktop)'))
     PortName = $installedPrinter.PortName
     Default = ($details.Default -eq $true)
     WorkOffline = ($details.WorkOffline -eq $true)
     PrinterStatus = $details.PrinterStatus
     ExtendedPrinterStatus = $details.ExtendedPrinterStatus
     DetectedErrorState = $details.DetectedErrorState
-    PaperNames = @($details.PrinterPaperNames)
+    PaperNames = $(if($details.PrinterPaperNames){@($details.PrinterPaperNames)}else{@($paperSizes | ForEach-Object {$_.Name})})
     PagesPerMinute = $details.AveragePagesPerMinute
-    SupportsDuplex = $settings.CanDuplex
-    SupportsColor = $settings.SupportsColor
-    PaperSizes = @($settings.PaperSizes | ForEach-Object { [pscustomobject]@{Name=$_.PaperName;Kind=$_.RawKind;Width=$_.Width;Height=$_.Height} })
+    SupportsDuplex = $duplex
+    SupportsColor = $color
+    PaperSizes = $paperSizes
   }
 })
-ConvertTo-Json -InputObject $rows -Depth 4 -Compress
+$completionLog = $null
+try { $completionLog = Get-WinEvent -ListLog 'Microsoft-Windows-PrintService/Operational' -ErrorAction Stop } catch { }
+$completionLogReadable = $false
+if($completionLog -and $completionLog.IsEnabled) {
+  try {
+    Get-WinEvent -LogName 'Microsoft-Windows-PrintService/Operational' -MaxEvents 1 -ErrorAction Stop | Out-Null
+    $completionLogReadable = $true
+  } catch {
+    if($_.FullyQualifiedErrorId -match 'NoMatchingEventsFound') { $completionLogReadable = $true }
+  }
+}
+ConvertTo-Json -InputObject @{ Printers=$rows; SpoolerRunning=$spoolerRunning; CompletionLoggingEnabled=($completionLog.IsEnabled -eq $true); CompletionLoggingReadable=$completionLogReadable } -Depth 6 -Compress
 `
 
 // Microsoft Win32_Printer DetectedErrorState values.
@@ -119,8 +214,17 @@ export function parseWindowsPrinterOutput(output: string): ScannedPrinter[] {
       status = 'idle'
     }
 
+    // Providers can disagree after reconnecting. Keep the warning, but let staff
+    // try a native queue reporting normal instead of trusting stale WMI flags.
+    const nativeReady = has('normal','idle','printing','busy','processing','ioactive','warmingup','initializing','initialization')
+    const nativeBlocked = has('offline','notavailable','serverunknown','error','paperjam','paperout','paperproblem','paused','notoner','dooropen','userintervention','pendingdeletion')
+    if (nativeReady && !nativeBlocked && ['offline','error','paused'].includes(status)) {
+      status = 'unknown'
+      issues.unshift('Conflicting Windows driver readings; readiness is unverified')
+    }
+
     // Identify known software output drivers without guessing from a printer's user-defined name.
-    const isVirtual = /onenote|microsoft print to pdf|microsoft xps|fax|pdf|document writer/i.test(driverName)
+    const isVirtual = printer.VirtualQueue === true || /onenote|microsoft print to pdf|microsoft xps|fax|pdf|document writer/i.test(driverName)
       || /^(nul:|portprompt:|file:|shrfax:|xpsport:)/i.test(portName)
 
     return {
@@ -141,31 +245,96 @@ export function parseWindowsPrinterOutput(output: string): ScannedPrinter[] {
   }).sort((a, b) => Number(b.isDefault) - Number(a.isDefault) || a.name.localeCompare(b.name))
 }
 
-let activeScan: Promise<PrinterScanSnapshot> | null = null
+type Capabilities = Pick<ScannedPrinter, 'paperNames' | 'paperSizes' | 'supportsColor' | 'supportsDuplex' | 'pagesPerMinute' | 'isDefault'>
+interface CapabilityEntry { signature: string; value: Capabilities; at: number }
+interface DiscoveryState {
+  cache: ReturnType<typeof createScanCache<PrinterScanSnapshot>>
+  capabilities: Map<string, CapabilityEntry>
+  selected: Map<string, Promise<void>>
+  enrichment: Promise<void> | null
+  enrichedAt: number
+  enrichmentAttempt: number
+  logging?: Pick<PrinterScanSnapshot, 'completionLoggingEnabled' | 'completionLoggingReadable'>
+}
+const shared = globalThis as typeof globalThis & { jncPrinterDiscovery?: DiscoveryState }
+const signature = (printer: ScannedPrinter) => JSON.stringify([printer.driverName, printer.portName])
+const capabilityValue = (printer: ScannedPrinter): Capabilities => ({ paperNames: printer.paperNames, paperSizes: printer.paperSizes,
+  supportsColor: printer.supportsColor, supportsDuplex: printer.supportsDuplex, pagesPerMinute: printer.pagesPerMinute, isDefault: printer.isDefault })
+const CAPABILITY_TTL = 10 * 60_000
 
-export async function scanWindowsPrinters(): Promise<PrinterScanSnapshot> {
-  if (process.platform !== 'win32') throw new Error('Printer scanning requires the app to run on the Windows computer connected to your printers.')
-  if (activeScan) return activeScan
-
-  activeScan = (async () => {
+function discovery(): DiscoveryState {
+  if (shared.jncPrinterDiscovery) return shared.jncPrinterDiscovery
+  const state: DiscoveryState = { capabilities: new Map(), selected: new Map(), enrichment: null, enrichedAt: 0, enrichmentAttempt: -Infinity,
+    cache: createScanCache({ load: async () => {
     let stdout: string
     try {
-      const result = await execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_SCAN], {
-        windowsHide: true, timeout: 20_000, maxBuffer: 4 * 1024 * 1024, encoding: 'utf8',
+      const result = await execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', QUICK_SCAN], {
+        windowsHide: true, timeout: 10_000, maxBuffer: 4 * 1024 * 1024, encoding: 'utf8',
       })
       stdout = result.stdout
     } catch {
       throw new Error('Could not scan printers. Check that the Windows Print Spooler is running, then try again.')
     }
-    const installed = parseWindowsPrinterOutput(stdout)
+    const raw = JSON.parse(stdout.replace(/^\uFEFF/, '').trim())
+    const installed = parseWindowsPrinterOutput(JSON.stringify(raw.Printers ?? raw))
+    const names = new Set(installed.map(printer => printer.name))
+    for (const name of state.capabilities.keys()) if (!names.has(name)) state.capabilities.delete(name)
     return {
+      spoolerRunning: typeof raw.SpoolerRunning === 'boolean' ? raw.SpoolerRunning : undefined,
+      completionLoggingEnabled: typeof raw.CompletionLoggingEnabled === 'boolean' ? raw.CompletionLoggingEnabled : undefined,
+      completionLoggingReadable: typeof raw.CompletionLoggingReadable === 'boolean' ? raw.CompletionLoggingReadable : undefined,
       printers: installed.filter(printer => !printer.isVirtual),
       virtualPrinters: installed.filter(printer => printer.isVirtual),
       scannedAt: new Date().toISOString(),
       computerName: hostname(),
     }
-  })()
+  } }) }
+  shared.jncPrinterDiscovery = state
+  return state
+}
 
-  try { return await activeScan } finally { activeScan = null }
+function enrich(state: DiscoveryState, snapshot: PrinterScanSnapshot) {
+  const missing = snapshot.printers.some(printer => state.capabilities.get(printer.name)?.signature !== signature(printer))
+  if (state.enrichment || Date.now() - state.enrichmentAttempt < 30_000 || (!missing && Date.now() - state.enrichedAt < CAPABILITY_TTL)) return
+  state.enrichmentAttempt = Date.now()
+  // Read slow, mostly static metadata separately. Never overwrite current
+  // readiness with the older status contained in this enrichment response.
+  state.enrichment = (async () => {
+    const { stdout } = await execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', WINDOWS_SCAN], {
+      windowsHide: true, timeout: 20_000, maxBuffer: 4 * 1024 * 1024, encoding: 'utf8',
+    })
+    const raw = JSON.parse(stdout.replace(/^\uFEFF/, '').trim())
+    for (const printer of parseWindowsPrinterOutput(JSON.stringify(raw.Printers ?? raw))) {
+      state.capabilities.set(printer.name, { signature: signature(printer), value: capabilityValue(printer), at: Date.now() })
+    }
+    state.logging = { completionLoggingEnabled: raw.CompletionLoggingEnabled, completionLoggingReadable: raw.CompletionLoggingReadable }
+    state.enrichedAt = Date.now()
+  })().catch(() => { /* Names/status remain available if a driver metadata call times out. */ }).finally(() => { state.enrichment = null })
+}
+
+export async function scanWindowsPrinters({ force = false, printerName }: { force?: boolean; printerName?: string } = {}): Promise<PrinterScanSnapshot> {
+  if (process.platform !== 'win32') throw new Error('Printer scanning requires the app to run on the Windows computer connected to your printers.')
+  const state = discovery(), result = await state.cache.read(force), snapshot = result.value
+  const selected = snapshot.printers.find(printer => printer.name === printerName)
+  if (force && selected) {
+    const cached = state.capabilities.get(selected.name)
+    if (!cached || cached.signature !== signature(selected) || Date.now() - cached.at >= CAPABILITY_TTL) {
+      if (!state.selected.has(selected.name)) state.selected.set(selected.name, (async () => {
+        const { stdout } = await execFileAsync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', SELECTED_CAPABILITIES], {
+          windowsHide: true, timeout: 8_000, maxBuffer: 1024 * 1024, encoding: 'utf8', env: { ...process.env, JNC_CAPABILITY_PRINTER: selected.name },
+        })
+        const [details] = parseWindowsPrinterOutput(stdout)
+        state.capabilities.set(selected.name, { signature: signature(selected), value: { ...capabilityValue(details), isDefault: selected.isDefault }, at: Date.now() })
+      })().catch(() => {}).finally(() => { state.selected.delete(selected.name) }))
+      await state.selected.get(selected.name)
+    }
+  }
+  enrich(state, snapshot)
+  const apply = (printer: ScannedPrinter): ScannedPrinter => {
+    const entry = state.capabilities.get(printer.name)
+    return entry?.signature === signature(printer) ? { ...printer, ...entry.value } : printer
+  }
+  return { ...snapshot, ...state.logging, printers: snapshot.printers.map(apply), virtualPrinters: snapshot.virtualPrinters.map(apply),
+    refreshing: result.refreshing || state.enrichment !== null, refreshError: result.error }
 }
 

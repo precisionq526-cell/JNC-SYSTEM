@@ -1,42 +1,31 @@
 'use server'
-import { z } from 'zod'
 import { requireAdmin } from '@/lib/admin/require-admin'
 import { supabaseAdmin } from '@/lib/supabase/admin'
 import { isUuid } from '@/lib/utils/uuid'
 import { loadSopSettings } from '@/lib/sop/settings-server'
 import { intakeAvailability } from '@/lib/sop/policy'
 import { readPickupToken } from '@/lib/sop/pickup-token'
-import { cacheValue } from '@/lib/sop/local-store'
+import { queueOrderTicket } from '@/lib/server/ticket-email'
+import { verifiedPrintWorkflowReady } from '@/lib/printing/workflow-version'
 
 export async function getShopAvailabilityAction() {
-  try { const settings=await loadSopSettings();return {ok:true as const,...intakeAvailability(settings.policy),policy:settings.policy,configured:settings.configured,offline:settings.offline} }
+  try { const [settings,layoutReady]=await Promise.all([loadSopSettings(),verifiedPrintWorkflowReady()]);return {ok:true as const,...intakeAvailability(settings.policy),policy:settings.policy,configured:settings.configured,offline:settings.offline,layoutReady} }
   catch {return {ok:false as const,accepting:false,reason:'Shop availability could not be verified.'}}
 }
 export async function getSopSettingsAction() {
   const auth=await requireAdmin();if(!auth.ok)return auth
   try{return {ok:true as const,data:await loadSopSettings()}}catch{return {ok:false as const,error:'Operational settings could not be loaded.'}}
 }
-const amount=z.number().finite().min(0).max(999999)
-const policySchema=z.object({intakeState:z.enum(['online','offline','closed']),enforceHours:z.boolean(),openingMinute:z.number().int().min(0).max(1438),closingMinute:z.number().int().min(1).max(1439),workingDays:z.array(z.number().int().min(0).max(6)).min(1).max(7),completionBufferMinutes:z.number().min(0).max(60),dispatchMode:z.enum(['walkins-first','deadline-aware']),unpaidTimeoutMinutes:z.number().int().min(5).max(120),uncollectedHours:z.number().int().min(1).max(720)})
-const rates=z.object({bw:amount,accents:amount,images:amount})
-const pricingSchema=z.object({rates:z.object({Short:rates,A4:rates,Long:rates,Legal:rates}),finishing:z.record(z.string().trim().min(1).max(50),amount),studentDiscounts:z.object({textLow:amount,textHigh:amount,imageLow:amount,imageHigh:amount})})
-export async function saveSopSettingsAction(input:unknown) {
+export async function saveSopSettingsAction(_input:unknown) {
+  void _input
   const auth=await requireAdmin();if(!auth.ok)return auth
-  const parsed=z.object({policy:policySchema,pricing:pricingSchema}).safeParse(input)
-  if(!parsed.success)return {ok:false as const,error:'Check hours, policy values, and non-negative prices.'}
-  const {policy,pricing}=parsed.data
-  if(policy.openingMinute>=policy.closingMinute || new Set(policy.workingDays).size!==policy.workingDays.length)return {ok:false as const,error:'Use distinct working days and a closing time after opening.'}
-  for(const row of Object.values(pricing.rates))if(Math.max(pricing.studentDiscounts.textLow,pricing.studentDiscounts.textHigh)>Math.min(row.bw,row.accents) || Math.max(pricing.studentDiscounts.imageLow,pricing.studentDiscounts.imageHigh)>row.images)return {ok:false as const,error:'Student discounts cannot exceed the applicable page rate.'}
-  const result=await supabaseAdmin.from('sop_settings').update({policy,pricing,updated_at:new Date().toISOString(),updated_by:auth.userId}).eq('id',1).select('id').single()
-  if(result.error)return {ok:false as const,error:'Settings were not saved. Apply the SOP migration and check the connection.'}
-  cacheValue('sop-settings',{policy,pricing,configured:true,offline:false})
-  await supabaseAdmin.from('audit_log').insert({event_type:'shop_policy_saved',entity_type:'sop_settings',actor_id:auth.userId,actor_role:'admin',metadata:{policy,pricing}})
-  return {ok:true as const}
+  return {ok:false as const,error:'Shop policy and standard prices are fixed. The pricing editor is no longer available.'}
 }
 export async function verifyStudentAction(orderId:string,approved:boolean,reason='') {
   const auth=await requireAdmin();if(!auth.ok)return auth
   if(!isUuid(orderId) || typeof approved!=='boolean' || reason.length>500)return {ok:false as const,error:'Invalid student review.'}
   const result=await supabaseAdmin.rpc('verify_sop_student',{p_order_id:orderId,p_approved:approved,p_reason:reason,p_actor_id:auth.userId})
+  if (!result.error && approved) await queueOrderTicket(orderId).catch(()=>{})
   return result.error?{ok:false as const,error:result.error.message}:{ok:true as const}
 }
 export async function setOrderEstimateAction(orderId:string,setup:number,total:number){

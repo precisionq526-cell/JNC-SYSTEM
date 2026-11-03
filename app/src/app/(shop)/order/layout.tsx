@@ -1,6 +1,7 @@
 import { ShopHeader } from '@/components/shop/shop-header'
 import { ShopFooter } from '@/components/shop/shop-footer'
 import './customer-order.css'
+export const maxDuration = 300
 
 export default function OnlineOrderLayout({ children }: { children: React.ReactNode }) {
   return (

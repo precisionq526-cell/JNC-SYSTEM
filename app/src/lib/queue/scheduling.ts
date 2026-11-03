@@ -1,4 +1,9 @@
+import { sortOrders, ORDER_SORTS, type OrderSort } from './order-sort'
+
 export interface SchedulingJob {
+  orderNumber?: string
+  submittedAt?: string
+  workflowTasks?: unknown
   setupMinutes?: number
   id: string
   createdAt: string
@@ -11,6 +16,7 @@ export interface SchedulingJob {
 }
 
 export interface DispatchSettings {
+  laneAlgorithms?: { 'walk-in': OrderSort; schedule: OrderSort }
   dispatchMode?: 'walkins-first' | 'deadline-aware'
   completionBufferMinutes?: number
   activeServers: number
@@ -59,19 +65,33 @@ export function rankWaitingJobs(jobs: SchedulingJob[], settings: DispatchSetting
   const meanPages = pages.length ? pages.reduce((sum, value) => sum + value, 0) / pages.length : 1
   const score = (job: SchedulingJob) => atcPriority(job, now, meanService, meanPages, settings)
   const priority = (a: SchedulingJob, b: SchedulingJob) => score(b) - score(a) || chronological(a, b)
-  if(settings.dispatchMode==='walkins-first')return [...waiting.filter(job=>!job.dueAt).sort(chronological),...scheduled.sort(priority)].map((job,index)=>({job,position:index+1,atcScore:job.dueAt?score(job):null,reason:job.dueAt?'Scheduled ATC-P priority after walk-ins':'Walk-in: first come, first served'}))
+  const applySelectedAlgorithms = (rows: {job: SchedulingJob; position: number; atcScore: number | null; reason: string}[]) => {
+    if (!settings.laneAlgorithms) return rows
+    const groups = [false, true].map(scheduled => {
+      const lane = scheduled ? 'schedule' : 'walk-in', algorithm = settings.laneAlgorithms![lane]
+      const bucket = rows.filter(row => !!row.job.dueAt === scheduled)
+      if (algorithm === 'dispatch') return bucket
+      const byId = new Map(bucket.map(row => [row.job.id, row]))
+      return sortOrders(bucket.map(({job}) => ({ id: job.id, order_number: job.orderNumber ?? job.id, created_at: job.submittedAt ?? job.createdAt,
+        estimated_duration_minutes: job.serviceMinutes, pickupAt: job.dueAt, service_options: { 'Workflow tasks': job.workflowTasks } })), algorithm)
+        .map(job => ({ ...byId.get(job.id)!, reason: 'Selected algorithm: ' + ORDER_SORTS.find(([id]) => id === algorithm)?.[1] }))
+    })
+    const index = [0, 0]
+    return rows.map((row, position) => { const lane = row.job.dueAt ? 1 : 0; return { ...groups[lane][index[lane]++], position: position + 1 } })
+  }
+  if(settings.dispatchMode==='walkins-first')return applySelectedAlgorithms([...waiting.filter(job=>!job.dueAt).sort(chronological),...scheduled.sort(priority)].map((job,index)=>({job,position:index+1,atcScore:job.dueAt?score(job):null,reason:job.dueAt?'Scheduled ATC-P priority after walk-ins':'Walk-in: first come, first served'})))
   const aged = waiting.filter(job => (now - Date.parse(job.createdAt)) / 60_000 >= settings.maxWaitMinutes).sort(chronological)
   const agedIds = new Set(aged.map(job => job.id))
   const urgent = scheduled.filter(job => !agedIds.has(job.id) && (Date.parse(job.dueAt!) - now) / 60_000 <= job.serviceMinutes).sort(priority)
   const urgentIds = new Set(urgent.map(job => job.id))
   const walkIns = waiting.filter(job => !job.dueAt && !agedIds.has(job.id)).sort(chronological)
   const remaining = scheduled.filter(job => !agedIds.has(job.id) && !urgentIds.has(job.id)).sort(priority)
-  return [...aged, ...urgent, ...walkIns, ...remaining].map((job, index) => ({
+  return applySelectedAlgorithms([...aged, ...urgent, ...walkIns, ...remaining].map((job, index) => ({
     job, position: index + 1, atcScore: job.dueAt ? score(job) : null,
     reason: agedIds.has(job.id) ? 'Waiting limit reached - oldest first'
       : urgentIds.has(job.id) ? 'Pickup deadline needs attention'
       : job.dueAt ? 'Scheduled priority: pickup slack and processing time' : 'Walk-in: first come, first served',
-  }))
+  })))
 }
 
 /** Finite backlog projection. Never add the statistical Wq to this workload again. */

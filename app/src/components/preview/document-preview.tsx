@@ -9,6 +9,8 @@ import { PAPER_LABELS } from '@/lib/kiosk/print-options'
 import { paperPreviewLayout } from '@/lib/printing/print-plan'
 
 interface PreviewProps {
+  pageLayout?: string
+  onImageMove?: (x: number, y: number) => void
   printMargin?: number
   file: File
   width?: number
@@ -19,7 +21,9 @@ interface PreviewProps {
   onPageCount?: (count: number) => void
 }
 
-export function DocumentPreview({ file, width = 460, height = 650, grayscale = false, paperSize, photoSize, onPageCount,printMargin=0 }: PreviewProps) {
+export function DocumentPreview({ file, width = 460, height = 650, grayscale = false, paperSize, photoSize, onPageCount,printMargin=0, pageLayout, onImageMove }: PreviewProps) {
+  const drag = useRef<{ x: number; y: number } | null>(null)
+  const pageWidth = useRef(595.28)
   const container = useRef<HTMLDivElement>(null)
   const canvas = useRef<HTMLCanvasElement>(null)
   const pageCountCallback = useRef(onPageCount)
@@ -34,7 +38,7 @@ export function DocumentPreview({ file, width = 460, height = 650, grayscale = f
   const [zoom, setZoom] = useState(1)
   const [retry, setRetry] = useState(0)
   const kind = getFileEditorKind(file.name)
-  const renderedPaper = printMargin || kind === 'image' || kind === 'text' ? paperSize ?? 'A4' : undefined
+  const renderedPaper = printMargin || pageLayout || kind === 'image' || kind === 'text' ? paperSize ?? 'A4' : undefined
   const renderedPhotoSize = kind === 'image' ? photoSize : undefined
 
   useEffect(() => { pageCountCallback.current = onPageCount }, [onPageCount])
@@ -52,7 +56,7 @@ export function DocumentPreview({ file, width = 460, height = 650, grayscale = f
     void (async () => {
       try {
         if (kind) {
-          const bytes = await getDocumentPreviewBytes(file, { paperSize: renderedPaper, photoSize: renderedPhotoSize,printMargin })
+          const bytes = await getDocumentPreviewBytes(file, { paperSize: renderedPaper, photoSize: renderedPhotoSize,printMargin, pageLayout })
           const pdfjs = await import('pdfjs-dist')
           if (cancelled) return
           setPdfBytes(bytes.slice(0))
@@ -66,7 +70,7 @@ export function DocumentPreview({ file, width = 460, height = 650, grayscale = f
       finally { if (!cancelled) setLoading(false) }
     })()
     return () => { cancelled = true; void task?.destroy() }
-  }, [file, kind, retry, renderedPaper, renderedPhotoSize,printMargin])
+  }, [file, kind, retry, renderedPaper, renderedPhotoSize,printMargin, pageLayout])
 
   useEffect(() => {
     if (!pdf || !canvas.current) return
@@ -83,7 +87,8 @@ export function DocumentPreview({ file, width = 460, height = 650, grayscale = f
         const page = await pdf.getPage(pageIndex + 1)
         if (cancelled || !canvas.current) return
         const base = page.getViewport({ scale: 1 })
-        const sheet = paperPreviewLayout(base.width, base.height, paperSize)
+        const sheet = paperPreviewLayout(base.width, base.height, pageLayout ? undefined : paperSize)
+        pageWidth.current = sheet.width
         const scale = Math.min(Math.max(1, availableWidth - 20) / sheet.width, height / sheet.height) * zoom
         const ratio = Math.min(window.devicePixelRatio || 1, 2)
         const viewport = page.getViewport({ scale: sheet.scale * scale * ratio })
@@ -103,7 +108,7 @@ export function DocumentPreview({ file, width = 460, height = 650, grayscale = f
       }
     })()
     return () => { cancelled = true; task?.cancel() }
-  }, [pdf, pageIndex, availableWidth, height, zoom, paperSize])
+  }, [pdf, pageIndex, availableWidth, height, zoom, paperSize, pageLayout])
 
   const downloadPreview = () => {
     if (!pdfBytes) return
@@ -118,7 +123,11 @@ export function DocumentPreview({ file, width = 460, height = 650, grayscale = f
     <div className="preview-canvas-area" style={{ maxHeight: height + 20 }} aria-busy={loading || rendering}>
       {loading && <p role="status">{kind === 'office' ? 'Rendering the original document layout…' : 'Loading preview…'}</p>}
       {error && <div className="preview-error" role="alert"><FileText size={32} /><p>{error}</p><small>Your file is kept. A PDF exported from your document can also be uploaded.</small><p><button type="button" className="button button-outline" onClick={() => setRetry(value => value + 1)}>Retry preview</button></p></div>}
-      <canvas ref={canvas} role="img" aria-label={'Page ' + (pageIndex + 1) + ' of ' + file.name + (paperSize ? ' on ' + paperSize + ' paper' : '')} style={{ display: pdf && !error ? 'block' : 'none', filter: grayscale ? 'grayscale(1)' : undefined }} />
+      <canvas ref={canvas} role="img" aria-label={'Page ' + (pageIndex + 1) + ' of ' + file.name + (paperSize ? ' on ' + paperSize + ' paper' : '')}
+        onPointerDown={event => { if (!onImageMove || !pdf || rendering) return; event.currentTarget.setPointerCapture(event.pointerId); drag.current = { x: event.clientX, y: event.clientY } }}
+        onPointerCancel={() => { drag.current = null }}
+        onPointerUp={event => { const start = drag.current; drag.current = null; if (!start || !onImageMove) return; const factor = pageWidth.current * 25.4 / 72 / event.currentTarget.getBoundingClientRect().width; onImageMove((event.clientX - start.x) * factor, (event.clientY - start.y) * factor) }}
+        style={{ display: pdf && !error ? 'block' : 'none', filter: grayscale ? 'grayscale(1)' : undefined, touchAction: onImageMove ? 'none' : undefined, cursor: onImageMove ? 'move' : undefined, maxWidth: zoom === 1 ? '100%' : undefined }} />
     </div>
     {pdf && !error && <div className="preview-controls">
       <button type="button" aria-label="Previous preview page" onClick={() => setPageIndex(current => current - 1)} disabled={pageIndex === 0}><ChevronLeft size={18} /></button>

@@ -88,9 +88,10 @@ export async function submitPrintOnce<T>(folder: string, requestId: string, fing
   try { await writeDurable(ledger, JSON.stringify({ fingerprint, reprintOf: reprintOf ?? null, status: 'submitting', createdAt: new Date().toISOString() }), { flag: 'wx' }) }
   catch { throw new PrintUnconfirmedError('This print submission is already being handled. Check the print queue or retry the same request to read its receipt.') }
   try { await spool() }
-  catch {
-    await writeDurable(ledger, JSON.stringify({ fingerprint, reprintOf: reprintOf ?? null, status: 'unconfirmed', createdAt: new Date().toISOString() })).catch(() => {})
-    throw new PrintUnconfirmedError('Windows printing could not be confirmed. Check the printer queue and printed sheets before attempting this file again.')
+  catch (error) {
+    const reason = error instanceof Error ? error.message.slice(0, 1000) : 'Print-service communication failed.'
+    await writeDurable(ledger, JSON.stringify({ fingerprint, reprintOf: reprintOf ?? null, status: 'unconfirmed', createdAt: new Date().toISOString(), error: reason, receipt, auditEvent })).catch(() => {})
+    throw new PrintUnconfirmedError('Windows printing could not be confirmed. ' + reason + ' Check the printer queue and printed sheets before attempting this file again.', requestId)
   }
   try { await writeDurable(ledger, JSON.stringify({ fingerprint, reprintOf: reprintOf ?? null, status: 'submitted', receipt, auditEvent, auditSynced: false })) }
   catch { throw new PrintUnconfirmedError('Windows accepted the print job, but its receipt could not be saved. Check the queue and printed sheets before attempting this file again.') }

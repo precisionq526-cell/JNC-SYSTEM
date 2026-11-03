@@ -24,9 +24,9 @@ Keep the repository private if the project or included shop artwork is not inten
 
 ## Hosting
 
-The application needs a persistent Node server. Physical Windows printers, Office conversion and local buffer/recovery features require the shop Windows machine. GitHub Pages is static hosting and cannot run these server actions or local hardware integrations. A separate cloud frontend/backend split is not implemented by uploading the repository.
+The customer ordering pages and editors can run on Vercel using shared Supabase storage, quotes and settings, with Google Drive providing cloud Office previews. Physical Windows printers, the staff dashboard and local buffer/recovery features remain on the shop Windows machine. Follow [VERCEL-ORDERING.md](VERCEL-ORDERING.md) for the required migration, shared signing keys, private environment variables and coordinated shop activation. Import the repository with Root Directory `app`, Next.js and Node 24.x. GitHub Pages is static hosting and cannot run these server actions or local hardware integrations.
 
-The default start command listens on loopback port 3100. Before LAN/public exposure, configure the binding, trusted origins, HTTPS/reverse proxy and Supabase Auth URLs deliberately. Environment changes require a rebuild when they affect `NEXT_PUBLIC_*` values.
+The default start command listens on loopback port 3100. For a private shop LAN, reserve the Windows server PC's address and set `KIOSK_BIND_HOST=0.0.0.0` in `.env.local`. Set `NEXT_PUBLIC_LAN_IP` to the IP only (for example, `192.168.1.50`), and set `NEXT_PUBLIC_APP_URL` and `KIOSK_APP_URL` to `http://<server-lan-ip>:3100`. Rebuild/restart, allow inbound TCP 3100 only on the Windows Private network profile, and add the app URL to Supabase Auth's allowed redirect URLs. Customers use `/order`; staff use `/login?redirect=/admin`. Environment changes require a rebuild when they affect `NEXT_PUBLIC_*` values. Do not forward the port from the router to the public internet. Public hosting requires HTTPS, a reverse proxy, trusted origins and authentication/storage configuration.
 
 ## Automated checks
 

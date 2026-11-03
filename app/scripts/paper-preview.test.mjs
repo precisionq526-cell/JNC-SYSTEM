@@ -12,7 +12,8 @@ import * as mupdf from 'mupdf'
 const require = createRequire(import.meta.url)
 const url = code => 'data:text/javascript;base64,' + Buffer.from(code).toString('base64')
 const transpile = file => ts.transpileModule(fs.readFileSync(file, 'utf8'), { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText
-const optionsUrl = url(transpile('src/lib/kiosk/print-options.ts'))
+const layoutUrl = url(transpile('src/lib/printing/page-layout.ts'))
+const optionsUrl = url(transpile('src/lib/kiosk/print-options.ts').replace("'@/lib/printing/page-layout'", JSON.stringify(layoutUrl)))
 const planUrl = url(transpile('src/lib/printing/print-plan.ts').replace("'@/lib/kiosk/print-options'", JSON.stringify(optionsUrl)))
 const filesUrl = url(transpile('src/lib/editor/file-types.ts'))
 const officeUrl = url('export function exportOfficePreview() { throw new Error("Office is not used in these image/text tests.") }')
@@ -20,6 +21,7 @@ let renderer = transpile('src/lib/printing/file-pdf.ts').replace("import 'server
 for (const dependency of ['pdf-lib', '@pdf-lib/fontkit', 'sharp']) renderer = renderer.replace(`'${dependency}'`, JSON.stringify(pathToFileURL(require.resolve(dependency)).href))
 renderer = renderer.replace("'./print-plan'", JSON.stringify(planUrl)).replace("'@/lib/editor/file-types'", JSON.stringify(filesUrl)).replace("'@/lib/editor/office-preview-server'", JSON.stringify(officeUrl))
 renderer = renderer.replace("'../editor/text-document'", JSON.stringify(url(transpile('src/lib/editor/text-document.ts'))))
+renderer = renderer.replace("'./page-layout'", JSON.stringify(layoutUrl))
 const { prepareFilePdf } = await import(url(renderer))
 const sizes = { A4: [595.28, 841.89], Short: [612, 792], Long: [612, 936], Legal: [612, 1008] }
 

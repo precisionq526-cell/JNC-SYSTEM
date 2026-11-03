@@ -2,7 +2,7 @@
 
 import { useAdminData } from '@/components/admin/use-admin-data'
 import DataStatus from '@/components/admin/data-status'
-import { getAdminHardwareSnapshotAction } from '@/lib/actions/admin-data'
+import { getAdminHardwareSnapshotAction } from '@/lib/admin/read-client'
 import { AlertTriangle, MonitorSmartphone, Printer, RefreshCw, Server, Wifi, WifiOff } from 'lucide-react'
 import type { HardwareDevice } from '@/lib/types/database'
 

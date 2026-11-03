@@ -1,8 +1,8 @@
-import Image from 'next/image'
+import { SystemLogo } from '@/components/system-logo'
 
 export function Brand({ compact = false }: { compact?: boolean }) {
   return <span className={`brand-lockup ${compact ? 'brand-compact' : ''}`}>
-    <Image src="/jnconnect-logo.png" alt="JNConnect" width={140} height={40} className="brand-logo" priority />
+    <SystemLogo className="brand-logo" sizes="140px" preload />
     <span className="brand-name">JandC<span>Internet Cafe & Services</span></span>
   </span>
 }

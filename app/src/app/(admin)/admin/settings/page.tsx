@@ -1,18 +1,17 @@
 'use client'
 
 import Image from 'next/image'
-import {SopSettingsPanel} from '@/components/admin/sop-settings-panel'
-import {PrinterInspections} from '@/components/admin/printer-inspections'
+import {WalletSettingsPanel} from '@/components/admin/wallet-settings-panel'
 import Link from 'next/link'
 import { useEffect, useRef, useState } from 'react'
 import QRCode from 'qrcode'
 import { ArrowRight, Bell, Copy, ImagePlus, RotateCcw, ShieldCheck, X } from 'lucide-react'
 import toast from 'react-hot-toast'
-import { getAdminSettingsAction, updateQueueCapacityAction } from '@/lib/actions/admin-data'
+import { getAdminSettingsAction } from '@/lib/admin/read-client'
+import { updateQueueCapacityAction } from '@/lib/actions/admin-data'
 import { useAdminData } from '@/components/admin/use-admin-data'
 import DataStatus from '@/components/admin/data-status'
 import AdminDialog from '@/components/admin/admin-dialog'
-import PrinterStatusPanel from '@/components/admin/printer-status-panel'
 import { useAdminAppearance, type AdminAppearance } from '@/components/admin/appearance'
 
 export default function SettingsPage() {
@@ -62,9 +61,7 @@ export default function SettingsPage() {
         <section className="ref-settings-card ref-auth-card"><h2>Administrator authentication</h2><div className="ref-auth-grid"><div><p>Current access</p><div className="ref-auth-status"><ShieldCheck size={22} />{state.data?.profile?.role === 'admin' ? 'Authenticated administrator' : 'Checking session…'}</div><p className="ref-setting-help">Device authentication: {state.data ? state.data.deviceAuthConfigured ? 'Configured on server' : 'Not configured' : 'Checking…'}. Device secrets stay on the server.</p><button className="ref-copy-signin" onClick={() => { void navigator.clipboard.writeText(window.location.origin + '/login?redirect=/admin').then(() => toast.success('Sign-in link copied.'), () => toast.error('Could not copy the link.')) }}><Copy size={17} />Copy administrator sign-in link</button></div><div className="ref-auth-qr"><span>Sign-in QR</span>{qr && <Image src={qr} alt="QR code for administrator sign-in page" width={95} height={95} unoptimized />}<small>Sign-in required</small></div></div></section>
       </div>
     </div>
-    <SopSettingsPanel/>
-    <PrinterInspections/>
-    <section className="ref-settings-card ref-settings-printers"><PrinterStatusPanel view="table" /></section>
+    <WalletSettingsPanel/>
     <div className="ref-management-links"><Link href="/admin/services">Services & pricing<ArrowRight size={17} /></Link><Link href="/admin/kiosks">Hardware & kiosk status<ArrowRight size={17} /></Link><Link href="/admin/customers">Customer accounts<ArrowRight size={17} /></Link></div>
     {posterOpen && <AdminDialog onClose={() => setPosterOpen(false)} label="Shop poster preview" className="ref-poster-modal"><button data-dialog-autofocus="" className="ref-modal-close" aria-label="Close poster preview" onClick={() => setPosterOpen(false)}><X size={22} /></button><h2>Shop poster preview</h2><Image src={appearance.poster || '/services-flyer.png'} alt="Shop services poster" width={650} height={900} unoptimized /><p className="ref-setting-help">This browser’s poster preview.</p></AdminDialog>}
   </div>

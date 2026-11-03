@@ -1,14 +1,14 @@
 'use client'
 import {useCallback,useState} from 'react'
 import {reroutePrintAction} from '@/lib/actions/reroute-print'
-import {getWindowsPrintJobsAction} from '@/lib/actions/print-jobs'
-import {scanAdminPrintersAction} from '@/lib/actions/admin-data'
+import {getWindowsPrintJobsAction} from '@/lib/admin/read-client'
+import {useAdminPrinters} from './use-admin-printers'
 import {useAdminData} from './use-admin-data'
 import toast from 'react-hot-toast'
 export function PrintRecovery({orderId,history,refresh}:{orderId:string;history:{id:string;metadata:Record<string,unknown>}[];refresh:()=>Promise<void>}) {
   const [sourceId,setSourceId]=useState(''),[target,setTarget]=useState(''),[job,setJob]=useState(''),[printed,setPrinted]=useState('0'),[confirmed,setConfirmed]=useState(false),[busy,setBusy]=useState(false),[error,setError]=useState(''),[attempt,setAttempt]=useState<{key:string;id:string}|null>(null)
   const source=history.find(row=>row.id===sourceId) ?? history[0],sourcePrinter=String(source?.metadata.printerName ?? '')
-  const load=useCallback(()=>sourcePrinter?getWindowsPrintJobsAction(sourcePrinter):Promise.resolve({ok:true as const,data:[]}),[sourcePrinter]),jobs=useAdminData(load,10000),printers=useAdminData(scanAdminPrintersAction,30000)
+  const load=useCallback(()=>sourcePrinter?getWindowsPrintJobsAction(sourcePrinter):Promise.resolve({ok:true as const,data:[]}),[sourcePrinter]),jobs=useAdminData(load,10000),printers=useAdminPrinters()
   const matching=jobs.data?.filter(row=>source&&row.document.includes(source.id)) ?? [],jobId=matching.some(row=>String(row.id)===job)?Number(job):matching[0]?.id ?? 0
   const execute=async()=>{
     if(!source)return

@@ -6,6 +6,7 @@ import { hasServiceRoleConfig } from '@/lib/supabase/env-server'
 import { loadQueueSettings, loadQueueSnapshot } from '@/lib/queue/queue-service'
 import { pickupDeadline, type PlannedJob } from '@/lib/queue/scheduling'
 import { scanWindowsPrinters, type PrinterScanSnapshot } from '@/lib/hardware/windows-printers'
+import { ensureAutomaticPrinting } from '@/lib/printing/automatic-print'
 import type { FailoverEvent, HardwareDevice, Order, OrderFile, Profile, QueueEntry, Service, ServiceOption } from '@/lib/types/database'
 import { z } from 'zod'
 import { relationList, firstRelation } from '@/lib/supabase/relations'
@@ -34,7 +35,9 @@ export async function checkAdminDataHealthAction() {
     return order && queue.status !== expectedQueueStatus[order.status]
   }).length ?? 0
   let localAvailable=0,cloudAvailable=0,missingEverywhere=0,storageErrors=0
-  for (const file of files.data ?? []) {
+  const checkedFiles = files.data ?? []
+  // Bound storage concurrency instead of waiting for every remote file one by one.
+  for (let start = 0; start < checkedFiles.length; start += 6) await Promise.all(checkedFiles.slice(start, start + 6).map(async file => {
     let local=false
     try {local=!!file.local_path&&fs.statSync(file.local_path).isFile()&&fs.statSync(file.local_path).size===Number(file.file_size)}catch{}
     const cloud=await supabaseAdmin.storage.from(file.storage_bucket).info(file.storage_path)
@@ -43,7 +46,7 @@ export async function checkAdminDataHealthAction() {
     if(cloud.data)cloudAvailable++
     if(!local&&missing)missingEverywhere++
     if(cloud.error&&!missing)storageErrors++
-  }
+  }))
   return {ok:true as const,data:{orders:orders.data?.length??0,files:files.data?.length??0,
     ordersWithoutQueue:orders.data?.filter(o=>['pending','queued','processing'].includes(o.status)&&!queued.has(o.id)).length??0,queueStatusMismatches,
     localAvailable,cloudAvailable,missingEverywhere,storageErrors,queueConfigured:settings.isConfigured,
@@ -134,6 +137,7 @@ export async function getAdminOrdersAction(): Promise<ActionResult<AdminOrderRow
 export async function getAdminDashboardAction(): Promise<ActionResult<AdminDashboardRow[]>> {
   const auth = await requireAdmin()
   if (!auth.ok) return auth
+  try { ensureAutomaticPrinting(auth.userId) } catch { /* The setup checker reports unwritable runtime folders. */ }
 
   const { data, error } = await supabaseAdmin
     .from('orders')
@@ -146,17 +150,17 @@ export async function getAdminDashboardAction(): Promise<ActionResult<AdminDashb
   return { ok: true, data: (data ?? []).map(order => ({ ...order,services:firstRelation(order.services),queue_entries:relationList(order.queue_entries) })) as AdminDashboardRow[] }
 }
 
-export async function scanAdminPrintersAction(): Promise<ActionResult<PrinterScanSnapshot>> {
+export async function scanAdminPrintersAction(force = false): Promise<ActionResult<PrinterScanSnapshot>> {
   try {
     const auth = await requireAdmin()
     if (!auth.ok) return auth
-    return { ok: true, data: await scanWindowsPrinters() }
+    return { ok: true, data: await scanWindowsPrinters({ force: force === true }) }
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : 'Could not scan printers. Please try again.' }
   }
 }
 
-export async function getAdminQueueAction(): Promise<ActionResult<{
+export async function getAdminQueueAction(lane: 'all' | 'walk-in' | 'schedule' = 'all'): Promise<ActionResult<{
   orders: AdminQueueRow[]; telemetry: GGCMetrics; settings: QueueSettings; updatedAt: string
   empiricalWaitingBurdenRatio: number | null
   observations: { orderNumber: string; source: string; arrivalAt: string; startedAt: string; completedAt: string; waitMinutes: number; serviceMinutes: number; totalMinutes: number }[]
@@ -165,7 +169,8 @@ export async function getAdminQueueAction(): Promise<ActionResult<{
   if (!auth.ok) return auth
 
   try {
-    const snapshot = await loadQueueSnapshot()
+    if (!['all', 'walk-in', 'schedule'].includes(lane)) return { ok: false, error: 'Invalid queue.' }
+    const snapshot = await loadQueueSnapshot(undefined, lane)
     const byId = new Map(snapshot.plan.map(item => [item.id, item]))
     const orders = snapshot.orders.map(order => ({ ...order, dispatch: byId.get(order.id)!, pickupAt: pickupDeadline(order.service_options) })) as AdminQueueRow[]
     orders.sort((a, b) => (a.dispatch.position ?? 0) - (b.dispatch.position ?? 0))
@@ -188,6 +193,7 @@ export async function getAdminOperationalStatusAction(): Promise<ActionResult<{ 
   const auth = await requireAdmin()
   if (!auth.ok) return auth
   try {
+    ensureAutomaticPrinting(auth.userId)
     const [settings, devices,sop] = await Promise.all([
       loadQueueSettings(),
       scanWindowsPrinters(),loadSopSettings(),
@@ -288,7 +294,7 @@ export async function getAdminHistoryAction(): Promise<ActionResult<Order[]>> {
   const auth = await requireAdmin()
   if (!auth.ok) return auth
   const { data, error } = await supabaseAdmin.from('orders').select('*')
-    .in('status', ['collected', 'cancelled', 'failed']).order('created_at', { ascending: false }).limit(1000)
+    .in('status', ['completed', 'collected', 'cancelled', 'failed']).is('history_archived_at', null).order('created_at', { ascending: false }).limit(1000)
   if (error) return { ok: false, error: error.message }
   if (data?.length === 1000) return { ok: false, error: 'History exceeds 1,000 records. Use a narrower database report.' }
   return { ok: true, data: data ?? [] }

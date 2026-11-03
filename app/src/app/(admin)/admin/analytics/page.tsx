@@ -1,7 +1,7 @@
 'use client'
 
 import { Banknote, CheckCircle2, ClipboardList, Coins, Info, Wallet } from 'lucide-react'
-import { getAdminAnalyticsAction } from '@/lib/actions/admin-data'
+import { getAdminAnalyticsAction } from '@/lib/admin/read-client'
 import { money } from '@/lib/admin/display'
 import { useAdminData } from '@/components/admin/use-admin-data'
 import DataStatus from '@/components/admin/data-status'

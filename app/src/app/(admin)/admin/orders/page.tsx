@@ -4,10 +4,11 @@ import Link from 'next/link'
 import { useState } from 'react'
 import { CalendarDays, Copy, Eye, FileText, MoreHorizontal, Pencil, Search, Users, X } from 'lucide-react'
 import toast from 'react-hot-toast'
-import { getAdminOrdersAction, type AdminOrderRow } from '@/lib/actions/admin-data'
+import { getAdminOrdersAction } from '@/lib/admin/read-client'
+import type { AdminOrderRow } from '@/lib/actions/admin-data'
 import { updateOrderStatusAction } from '@/lib/actions/submit-order'
 import { getOrderFileSignedUrl } from '@/lib/actions/storage-signed'
-import { customerLabel, money, timestamp } from '@/lib/admin/display'
+import { customerLabel, money, timestamp, printSetting } from '@/lib/admin/display'
 import { pickupDeadline } from '@/lib/queue/scheduling'
 import type { OrderStatus } from '@/lib/types/database'
 import { useAdminData } from '@/components/admin/use-admin-data'
@@ -17,8 +18,8 @@ import { STATUS_LABELS, StatusBadge } from '@/components/admin/order-ui'
 import {ticketIsHeld as awaitingOnlinePayment} from '@/lib/sop/workflow'
 
 const transitions: Record<OrderStatus, OrderStatus[]> = {
-  pending: ['queued', 'processing', 'cancelled', 'failed'], queued: ['pending', 'processing', 'cancelled', 'failed'],
-  processing: ['finishing', 'cancelled', 'failed'],finishing:['completed','cancelled','failed'], completed: [],collected:[], cancelled: [], failed: [],
+  pending: ['queued', 'cancelled', 'failed'], queued: ['pending', 'cancelled', 'failed'],
+  processing: ['cancelled', 'failed'],finishing:['cancelled','failed'], completed: [],collected:[], cancelled: [], failed: [],
 }
 function manilaDate(value: string) { return new Date(value).toLocaleDateString('en-CA', { timeZone: 'Asia/Manila' }) }
 export default function OrdersPage() {
@@ -32,7 +33,7 @@ export default function OrdersPage() {
   const filtered = (state.data ?? []).filter(o => (status === 'all' || (status==='payment-review'?pendingPayments.some(row=>row.id===o.id):o.status === status))
     && (source === 'all' || (source === 'scheduled' ? !!pickupDeadline(o.service_options) : source === 'walk-in' ? !pickupDeadline(o.service_options) : o.source === source))
     && (date === 'all' || (date === 'today' ? manilaDate(o.created_at) === today : Date.parse(o.created_at) >= now - Number(date) * 86400000 && Date.parse(o.created_at) <= now))
-    && [o.order_number, o.customer_name, o.customer_email, o.services?.name].some(v => v?.toLowerCase().includes(search.trim().toLowerCase())))
+    && [o.id, o.order_number, o.customer_name, o.customer_email, o.services?.name].some(v => v?.toLowerCase().includes(search.trim().toLowerCase())))
   const pages = Math.max(1, Math.ceil(filtered.length / 10)), current = Math.min(page, pages)
   const edit = (o: AdminOrderRow) => { setEditing(o); setNextStatus(o.status) }
   const changeStatus = async () => {
@@ -74,11 +75,11 @@ export default function OrdersPage() {
       <div className="ref-table-scroll"><table className="ref-orders-table"><thead><tr>{['Customer / arrival', 'Order / service', 'Status', 'Order total', 'Files / queue', 'Actions'].map(h => <th key={h}>{h}</th>)}</tr></thead>
         <tbody>{filtered.slice((current - 1) * 10, current * 10).map((o, i) => <tr key={o.id}>
           <td><div className="ref-customer-cell"><div className="ref-row-number"><b>{(current - 1) * 10 + i + 1}</b><small>#{String(o.queue_entries?.[0]?.queue_number ?? '—').padStart(3, '0')}</small></div><span className={`ref-avatar ref-avatar-${i % 3}`}>{customerLabel(o).charAt(0).toUpperCase()}</span><div><Link className="ref-customer-name" href={'/admin/orders/' + o.id}>{customerLabel(o)}</Link><small>{timestamp(o.created_at)}</small><b className="ref-order-number">{o.order_number}</b><span className={`ref-source-tag ${pickupDeadline(o.service_options) ? 'scheduled' : ''}`}>{pickupDeadline(o.service_options) ? 'Scheduled' : 'Walk-in'}{o.source === 'online' ? ' · Online' : ''}</span></div></div></td>
-          <td><b className="ref-service-name">{o.services?.name ?? 'Service unavailable'}</b><div className="ref-service-options">{Object.entries(o.service_options ?? {}).filter(([key, value]) => !['Pickup At', 'Pickup Date', 'Pickup Time', 'Transaction Type'].includes(key) && ['string', 'number', 'boolean'].includes(typeof value)).map(([key, value]) => <small key={key}><FileText size={13} />{key}: {String(value)}</small>)}</div></td>
+          <td><b className="ref-service-name">{o.services?.name ?? 'Service unavailable'}</b><div className="ref-service-options">{Object.entries(o.service_options ?? {}).filter(([key, value]) => !['Pickup At', 'Pickup Date', 'Pickup Time', 'Transaction Type'].includes(key) && ['string', 'number', 'boolean'].includes(typeof value)).map(([key, value]) => <small key={key}><FileText size={13} />{key}: {printSetting(value, key)}</small>)}</div></td>
           <td><StatusBadge status={o.status} /><small className="ref-status-description">{awaitingOnlinePayment(o)?'Verification required · ticket not released':o.status === 'processing' ? 'Printing in progress' : o.status==='finishing'?'Finishing and quality checks':o.status === 'completed' ? 'Ready for collection' : ['pending', 'queued'].includes(o.status) ? `In queue · ${o.queue_entries?.[0]?.position ? `Position #${o.queue_entries[0].position}` : 'Awaiting assignment'}` : 'Order closed'}</small><small className="ref-status-description">Updated {timestamp(o.updated_at)}</small></td>
           <td><strong className="ref-order-total">{money(o.total_price)}</strong><span className={`ref-payment-tag ${o.is_paid ? 'paid' : ''}`}>{o.is_paid ? 'Paid & approved' : awaitingOnlinePayment(o)?'Awaiting verification':'Unpaid'}</span>{awaitingOnlinePayment(o) && <Link className="ref-file-link" href={'/admin/orders/'+o.id+'#payment-review'}>Review request</Link>}</td>
           <td><small className="ref-file-count"><FileText size={15} />{o.order_files?.length ?? 0} {(o.order_files?.length ?? 0) === 1 ? 'file' : 'files'}</small>{o.order_files?.map(f => <button className="ref-file-link" title={f.localAvailable ? 'Open verified local copy' : 'Download cloud copy'} key={f.id} onClick={() => void openFile(f)}>{f.file_name}</button>)}<Link className="ref-queue-link" href="/admin/queue"><Users size={17} />Queue #{o.queue_entries?.[0]?.queue_number ?? '—'}</Link></td>
-          <td><div className="ref-row-actions"><Link title="View order and files" aria-label={`View ${o.order_number}`} href={'/admin/orders/' + o.id}><Eye size={17} /></Link><button title="Update order status" aria-label={`Edit ${o.order_number}`} onClick={() => edit(o)}><Pencil size={16} /></button><details className="ref-more-menu"><summary aria-label={`More actions for ${o.order_number}`} title="More actions"><MoreHorizontal size={17} /></summary><div><button onClick={() => { void navigator.clipboard.writeText(o.order_number).then(() => toast.success('Order number copied.'), () => toast.error('Could not copy.')); }}><Copy size={15} />Copy order number</button><Link href={'/admin/orders/' + o.id}>Review files & print</Link><Link href="/admin/queue">View processing queue</Link></div></details></div></td>
+          <td><div className="ref-row-actions"><Link title="View saved customer print preview" aria-label={`View ${o.order_number}`} href={'/admin/orders/' + o.id + '#print-preview'}><Eye size={17} /></Link><button title="Update order status" aria-label={`Edit ${o.order_number}`} onClick={() => edit(o)}><Pencil size={16} /></button><details className="ref-more-menu"><summary aria-label={`More actions for ${o.order_number}`} title="More actions"><MoreHorizontal size={17} /></summary><div><button onClick={() => { void navigator.clipboard.writeText(o.order_number).then(() => toast.success('Order number copied.'), () => toast.error('Could not copy.')); }}><Copy size={15} />Copy order number</button><Link href={'/admin/orders/' + o.id}>Review files & print</Link><Link href="/admin/queue">View processing queue</Link></div></details></div></td>
         </tr>)}</tbody></table></div>
       {!filtered.length && <p className="ref-empty-line">{state.loading ? 'Loading orders…' : state.error ? 'Could not load orders. Use Refresh now.' : 'No matching database orders.'}</p>}
       <div className="ref-pagination"><span>Showing {filtered.length ? (current - 1) * 10 + 1 : 0}–{Math.min(current * 10, filtered.length)} of {filtered.length} orders</span><div><button disabled={current <= 1} onClick={() => setPage(current - 1)}>Previous</button><span>{current} / {pages}</span><button disabled={current >= pages} onClick={() => setPage(current + 1)}>Next</button></div></div>

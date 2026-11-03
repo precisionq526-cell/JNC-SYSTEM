@@ -18,9 +18,10 @@ const poppins = localFont({
 export const metadata: Metadata = {
   title: 'JandC Internet Cafe and Services',
   description: 'Online ordering system for printing and digital services.',
+  verification: { google: process.env.GOOGLE_SITE_VERIFICATION || undefined },
 }
 
-import { AuthProvider } from '@/lib/hooks/use-auth'
+import { AppToaster } from '@/components/app-toaster'
 
 export default function RootLayout({
   children,
@@ -30,9 +31,8 @@ export default function RootLayout({
   return (
     <html lang="en">
       <body className={`min-h-screen antialiased ${poppins.variable} font-sans`}>
-        <AuthProvider>
-          {children}
-        </AuthProvider>
+        <AppToaster />
+        {children}
       </body>
     </html>
   )

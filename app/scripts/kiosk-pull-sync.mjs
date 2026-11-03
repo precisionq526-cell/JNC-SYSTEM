@@ -35,7 +35,7 @@ async function recordStatus(summary) {
 }
 async function tick() {
   const response = await client.from('orders').select('id,order_number,local_synced,order_files(*)')
-    .in('status',['pending','queued','processing','completed']).order('created_at').limit(1000)
+    .in('status',['pending','queued','processing','finishing','completed']).order('created_at').limit(1000)
   if (response.error) throw new Error('Cannot read orders: ' + response.error.message)
   if (response.data.length === 1000) throw new Error('Sync exceeds 1,000 orders; configure a narrower worker scope')
   const summary = {dryRun,orders:0,synced:0,downloaded:0,missing:0,errors:[]}

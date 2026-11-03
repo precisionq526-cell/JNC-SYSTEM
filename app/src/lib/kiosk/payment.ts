@@ -1,5 +1,5 @@
 export type PaymentMethod = 'cash' | 'gcash' | 'maya'
-export interface PaymentAccount { method: Exclude<PaymentMethod, 'cash'>; name: string; number: string }
+export interface PaymentAccount { method: Exclude<PaymentMethod, 'cash'>; name: string; number: string; qrImage?: string }
 export interface OrderPayment { method: PaymentMethod; reference?: string; receiptPath?: string; receiptName?: string; receiptType?: string; status: 'unpaid' | 'pending-verification' | 'approved'; notes?: string; verifiedAt?:string; verifiedBy?:string; customerId?:string }
 export interface PaymentRecord {is_paid?:boolean;payment_method?:string|null;customer_notes?:string|null}
 const PREFIX = 'JNC_PAYMENT_V1:'
@@ -15,7 +15,7 @@ export function paymentAccounts(env: Record<string, string | undefined>): Paymen
 export function validatePayment(method: unknown, reference: unknown, receipt: {name:string;size:number;type:string} | null, accounts: PaymentAccount[]): string | null {
   if (method === 'cash') return receipt ? 'Choose an online payment method before attaching a receipt.' : null
   if (!['gcash', 'maya'].includes(String(method))) return 'Choose a payment method.'
-  if (!accounts.some(account => account.method === method)) return 'This online payment method is currently unavailable. Choose payment at pickup.'
+  if (!accounts.some(account => account.method === method)) return 'This wallet is currently unavailable. Choose another available wallet or contact the shop.'
   if (typeof reference !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9 -]{5,79}$/.test(reference.trim())) return 'Enter the payment reference number from your receipt (6–80 characters).'
   return paymentReceiptError(receipt)
 }

@@ -13,6 +13,8 @@ The customer interface supports file uploads, source-preserving document editing
 
 GitHub hosts the source and automated checks. Running the complete app requires a persistent Windows/Node server with its local storage and printers; GitHub Pages cannot run that backend.
 
+The customer ordering pages can also run separately on Vercel, using shared Supabase quotes, private direct uploads, Google Office conversion and shared pickup tickets. The Windows shop installation continues to process and print requests. Follow the [Vercel ordering setup](docs/VERCEL-ORDERING.md) before deploying; the shared database migration, shop signing key and Google authorization must be configured first.
+
 ## Local setup
 
 ```powershell
@@ -24,23 +26,26 @@ Copy-Item .env.example .env.local
 
 Fill in `.env.local` on the shop server. Keep the service-role key, device token and any administrative credentials out of Git. The example contains placeholders only.
 
-For a **new Supabase project**, apply the files in `app/supabase/migrations/` in filename order using the project's SQL Editor. Supabase migrations require the Supabase-provided Auth/Storage schemas. The latest SOP migration is `20261025_sop_operations.sql`; an existing installation should apply only unapplied migrations. Do not rerun older migrations blindly. Configure Auth URLs for the actual app address and create/promote an administrator through the project's approved account process; there is no default admin password.
+For a **new Supabase project**, apply the files in `app/supabase/migrations/` in filename order using the project's SQL Editor. Supabase migrations require the Supabase-provided Auth/Storage schemas. The staff print update `20261029130000_printing_lane_output_confirmation.sql` (workflow version 6) moves submission into the Printing lane before the engine starts, and Windows queue completion stays pending physical output approval. Staff use Mark as complete after checking the sheets. The latest migration, `20261103090000_cloud_ordering.sql`, adds private uploads, shared quotes/settings and the cloud ticket email queue; follow the [Vercel ordering setup](docs/VERCEL-ORDERING.md) before activating shared mode. An existing installation should apply only unapplied migrations. The [Windows-ready setup](docs/WINDOWS-READY-SETUP.md) explains the package that includes Node and the compiled app for a new or low-memory shop PC. Configure Auth URLs for the actual app address and create/promote an administrator through the project's approved account process; there is no default admin password.
 
 ```powershell
 npm run build
 npm run start
 ```
 
-Open [customer ordering](http://127.0.0.1:3100/order) or [staff sign-in](http://127.0.0.1:3100/login?redirect=/admin). For development, use `npm run dev`. Commands run from `app/`. The supplied launcher is for local development; use the build/start commands for a production process.
+Open [customer ordering](http://127.0.0.1:3100/order) or [staff sign-in](http://127.0.0.1:3100/login?redirect=/admin). For everyday use, double-click **Run Dashboard.bat**, or run `npm run local` from `app/`. This builds the optimized app after source/configuration changes and reuses that build on later launches, so opening a page does not compile it. The launcher runs in the background and saves logs in `output/`. Use `npm run dev` only while changing code. Commands run from `app/`.
+
+The Windows launcher resolves the app relative to its own folder, including paths with spaces and Unicode characters. Extract the entire project into a writable local folder on the destination PC, install the required Node version, run `npm ci`, and configure `.env.local`. Startup checks give specific instructions for missing prerequisites. A first build can take several minutes; the launcher shows progress and waits up to 15 minutes. Moving the project to another folder forces a new build. Reopening the launcher reuses its matching running instance; an earlier server with different code/settings must be stopped before the updated copy can use the same port. Closing a browser tab does not stop the server.
 
 ## Configuration and operation
 
 - Print files, private proofs, SQLite state and print receipts live outside Git. Back up the persistent runtime folder, including its signed-ticket key, together with the database/storage configuration.
-- Staff capacity is independent of physical printer count. Set shop hours, intake, dispatch policy, prices and finishing options in **Admin → Settings**.
-- Wallet payments require verified `PAYMENT_GCASH_*` / `PAYMENT_MAYA_*` account details and manual staff approval before ticket release. Leaving account details blank keeps those methods unavailable. Scheduled cash requests also require counter prepayment approval.
+- Staff capacity is independent of physical printer count. Print jobs can run in parallel across ready printer queues installed on the server; the staff setting controls service estimates and can pause dispatch. Set shop hours, intake, dispatch policy, prices and finishing options in **Admin → Settings**.
+- Configure wallet names, numbers and/or payment QR images in **Admin → Settings → Online payment accounts**. Settings persist in the shop server's recovery database and refresh on its customer checkout pages. The requested initial GCash account is included with its supplied masked name; replace that name with the verified full name. Maya stays disabled until configured. Environment wallet values remain a fallback before the first settings save. Online checkout requires name, email and phone. Walk-ins offer Pay at pickup alongside GCash/Maya; scheduled orders offer Prepay at counter alongside GCash/Maya. Scheduled counter prepayment and all applicable wallet/student checks must pass before ticket release.
+- Released online tickets start email delivery immediately from `precisionq526@gmail.com`, with the same signed pickup QR used on screen. Cash at pickup is emailed on confirmation with payment marked due; wallet and scheduled prepayment tickets wait for the required approvals. The server sends mail for phones and other connected PCs. Configure private `SMTP_USER`/`SMTP_PASS` values on the shop server (Gmail requires an App Password with 2-Step Verification). Pending and failed deliveries survive restarts. Ambiguous SMTP sends require staff review rather than an automatic duplicate; older approved orders are not emailed retroactively. See [ticket email setup](docs/TICKET-EMAIL.md).
 - Submitted wallet receipts stay pending until reviewed. Only expired unpaid counter requests without a receipt are eligible for automatic cancellation.
 - Reconnection automatically synchronizes accepted buffered files and proofs to the configured Supabase project. Normal admin sign-in remains required; uncertain physical print outcomes require staff inspection.
-- The default server binds to `127.0.0.1`. LAN/public hosting requires an explicitly configured host, trusted origin, HTTPS/reverse proxy and authentication/storage configuration. Never put the service-role key in a `NEXT_PUBLIC_*` variable.
+- The default server binds to `127.0.0.1`. For shop LAN access, reserve the Windows server PC's LAN address, set `KIOSK_BIND_HOST=0.0.0.0`, set `NEXT_PUBLIC_LAN_IP` to the IP only (for example, `192.168.1.50`), and set `NEXT_PUBLIC_APP_URL` and `KIOSK_APP_URL` to `http://<server-lan-ip>:3100`. Rebuild/restart after changing `.env.local`, allow inbound TCP 3100 on the Windows Private network profile, and add the same app URL to Supabase Auth's allowed redirect URLs. Admin pages still require normal admin sign-in. Keep the network private; public hosting requires HTTPS, a reverse proxy, trusted origins and authentication/storage configuration. Never put the service-role key in a `NEXT_PUBLIC_*` variable.
 
 See [launch instructions](docs/GITHUB-LAUNCH.md) and the [SOP implementation record](docs/SOP-IMPLEMENTATION.md). The earlier numbered design documents record the initial architecture; the implementation record and current source describe the latest workflow.
 

@@ -2,7 +2,8 @@
 
 import Link from 'next/link'
 import { CalendarDays, CheckCircle2, FileCheck2, Printer } from 'lucide-react'
-import { getAdminDashboardAction, type AdminDashboardRow } from '@/lib/actions/admin-data'
+import { getAdminDashboardAction } from '@/lib/admin/read-client'
+import type { AdminDashboardRow } from '@/lib/actions/admin-data'
 import { ticketIsHeld } from '@/lib/sop/workflow'
 import { pickupDeadline } from '@/lib/queue/scheduling'
 import { customerLabel, money, timestamp } from '@/lib/admin/display'
@@ -13,12 +14,12 @@ import DataHealthPanel from '@/components/admin/data-health-panel'
 import { compactSpecs, EmptyOrders, OrderProgressAction } from '@/components/admin/order-ui'
 
 export default function AdminDashboardPage() {
-  const state = useAdminData(getAdminDashboardAction)
+  const state = useAdminData(getAdminDashboardAction,5000)
   const held = (state.data ?? []).filter(o=>ticketIsHeld(o) && !['cancelled','failed','collected'].includes(o.status))
   const orders = (state.data ?? []).filter(o=>!ticketIsHeld(o))
   const active = (o: AdminDashboardRow) => ['pending', 'queued', 'processing','finishing'].includes(o.status)
   const groups = [
-    { label: 'Confirm print', icon: FileCheck2, tone: 'red', rows: orders.filter(o => ['pending', 'queued'].includes(o.status)) },
+    { label: 'Queued orders', icon: FileCheck2, tone: 'red', rows: orders.filter(o => ['pending', 'queued'].includes(o.status)) },
     { label: 'Printing / finishing', icon: Printer, tone: 'purple', rows: orders.filter(o => o.status === 'processing' || o.status==='finishing') },
     { label: 'Complete orders', icon: CheckCircle2, tone: 'green', rows: orders.filter(o => o.status === 'completed') },
     { label: 'Scheduled orders', icon: CalendarDays, tone: 'yellow', rows: orders.filter(o => active(o) && pickupDeadline(o.service_options)).sort((a,b) => Date.parse(pickupDeadline(a.service_options)!) - Date.parse(pickupDeadline(b.service_options)!)) },
@@ -32,7 +33,7 @@ export default function AdminDashboardPage() {
         <h2 className="ref-board-heading"><span><group.icon size={23} />{group.label}</span><b>{state.data ? group.rows.length : '—'}</b></h2>
         <div className="ref-board-scroll">
           {group.rows.map(o => <article key={o.id} className="ref-home-card">
-            <div className="ref-card-title"><Link href={'/admin/orders/' + o.id}>{group.tone === 'yellow' ? customerLabel(o) : o.order_number}</Link><strong>{money(o.total_price)}</strong></div>
+            <div className="ref-card-title"><Link href={'/admin/orders/' + o.id + (o.status==='completed'?'/completed#completed-order':'')}>{group.tone === 'yellow' ? customerLabel(o) : o.order_number}</Link><strong>{money(o.total_price)}</strong></div>
             {group.tone === 'yellow' && <><p>{o.customer_phone || 'Phone not recorded'}</p><p className="ref-contact">{o.customer_email || 'Email not recorded'}</p></>}
             <p className="ref-compact-specs" title={compactSpecs(o.service_options)}>{compactSpecs(o.service_options)}</p>
             {group.tone === 'yellow' ? <Link className="ref-pickup-date" href={'/admin/orders/' + o.id}><CalendarDays size={18} />{timestamp(pickupDeadline(o.service_options))}</Link>

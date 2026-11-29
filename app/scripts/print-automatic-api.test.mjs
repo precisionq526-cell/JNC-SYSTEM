@@ -6,11 +6,11 @@ import os from 'node:os'
 import {createRequire} from 'node:module'
 import {typescriptLoader} from './lib/load-typescript.mjs'
 const require=createRequire(import.meta.url),url=source=>'data:text/javascript;base64,'+Buffer.from(source).toString('base64')
-let auth={ok:false,error:'Unauthorized'},saves=[],checks=0
-globalThis.__autoApi={get auth(){return auth},saves,check(){checks++;return {ready:true}}}
+let auth={ok:false,error:'Unauthorized'},saves=[],checks=0,mode='automatic'
+globalThis.__autoApi={get auth(){return auth},initialize(){return {enabled:mode==='automatic',mode}},save(actor,enabled){saves.push({enabled,actor});mode=enabled?'automatic':'manual';return this.initialize()},check(){checks++;return {ready:true}}}
 const overrides=new Map([
   [path.resolve('src/lib/admin/require-admin.ts'),url(`export const requireAdmin=async()=>globalThis.__autoApi.auth`)],
-  [path.resolve('src/lib/printing/automatic-print.ts'),url(`export const ensureAutomaticPrinting=(actor)=>{globalThis.__autoApi.saves.push({enabled:true,actor});return {enabled:true}}`)],
+  [path.resolve('src/lib/printing/automatic-print.ts'),url(`export const ensureAutomaticPrinting=()=>globalThis.__autoApi.initialize();export const setAutomaticPrinting=(actor,enabled)=>globalThis.__autoApi.save(actor,enabled)`)],
   [path.resolve('src/lib/sop/local-store.ts'),url(`export const runtimePath=()=>'.test-runtime'`)],
   [path.resolve('src/lib/printing/print-setup.ts'),url(`export const checkPrintSetup=async()=>globalThis.__autoApi.check()`)],
 ])
@@ -22,13 +22,21 @@ test('anonymous callers cannot read setup or change automatic printing',async()=
   assert.equal((await check.GET(new Request('http://shop.local:3100/api/admin/print/check'))).status,401)
   assert.equal(saves.length,0);assert.equal(checks,0)
 })
-test('authenticated status binds automatic printing to the verified admin and rejects obsolete pause requests',async()=>{
+test('only same-origin requests with a valid mode can save printing settings',async()=>{
   auth={ok:true,userId:'authenticated-admin'}
-  assert.equal((await api.POST(request({enabled:false},'http://other.local'))).status,405)
-  assert.equal((await api.POST(request({enabled:false,actorId:'forged-actor'}))).status,405)
+  assert.equal((await api.POST(request({mode:'manual'},'http://other.local'))).status,403)
+  for(const body of [{enabled:false},{mode:'manual',actorId:'forged-actor'},{mode:'anything'},null,{mode:{toString:'manual'}}])assert.equal((await api.POST(request(body))).status,400)
   assert.equal(saves.length,0)
-  const result=await api.GET()
-  assert.equal(result.status,200);assert.deepEqual(saves,[{enabled:true,actor:'authenticated-admin'}])
+})
+
+test('Automatic and Manual use the authenticated actor and status reads preserve Manual',async()=>{
+  let result=await api.POST(request({mode:'manual'}))
+  assert.equal(result.status,200);assert.equal((await result.json()).data.mode,'manual')
+  assert.deepEqual(saves,[{enabled:false,actor:'authenticated-admin'}])
+  const read=await api.GET();assert.equal((await read.json()).data.mode,'manual');assert.equal(saves.length,1)
+  result=await api.POST(request({mode:'automatic'}))
+  assert.equal((await result.json()).data.mode,'automatic')
+  assert.deepEqual(saves[1],{enabled:true,actor:'authenticated-admin'})
   assert.equal(result.headers.get('cache-control'),'private, no-store')
 })
 test('setup inspection rejects malformed printer names and stays private',async()=>{

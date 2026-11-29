@@ -3,23 +3,46 @@ import { requireAdmin } from '@/lib/admin/require-admin'
 import { supabaseAdmin } from '@/lib/supabase/admin'
 import { isUuid } from '@/lib/utils/uuid'
 import { loadSopSettings } from '@/lib/sop/settings-server'
-import { intakeAvailability } from '@/lib/sop/policy'
+import { intakeAvailability, walkInHoursError } from '@/lib/sop/policy'
 import { readPickupToken } from '@/lib/sop/pickup-token'
 import { queueOrderTicket } from '@/lib/server/ticket-email'
 import { verifiedPrintWorkflowReady } from '@/lib/printing/workflow-version'
+import { z } from 'zod'
+import { cacheValue } from '@/lib/sop/local-store'
+
+const shopHoursSchema = z.object({
+  openingMinute: z.number().int().min(0).max(1439),
+  closingMinute: z.number().int().min(0).max(1439),
+  workingDays: z.array(z.number().int().min(0).max(6)).min(1).max(7),
+}).strict().refine(hours => hours.openingMinute < hours.closingMinute)
+  .refine(hours => new Set(hours.workingDays).size === hours.workingDays.length)
 
 export async function getShopAvailabilityAction() {
-  try { const [settings,layoutReady]=await Promise.all([loadSopSettings(),verifiedPrintWorkflowReady()]);return {ok:true as const,...intakeAvailability(settings.policy),policy:settings.policy,configured:settings.configured,offline:settings.offline,layoutReady} }
+  try {
+    const [settings, layoutReady] = await Promise.all([loadSopSettings(), verifiedPrintWorkflowReady()])
+    const now = new Date()
+    return { ok:true as const, ...intakeAvailability(settings.policy, now), walkInHoursError:walkInHoursError(settings.policy, now),
+      policy:settings.policy, configured:settings.configured, offline:settings.offline, layoutReady }
+  }
   catch {return {ok:false as const,accepting:false,reason:'Shop availability could not be verified.'}}
 }
 export async function getSopSettingsAction() {
   const auth=await requireAdmin();if(!auth.ok)return auth
   try{return {ok:true as const,data:await loadSopSettings()}}catch{return {ok:false as const,error:'Operational settings could not be loaded.'}}
 }
-export async function saveSopSettingsAction(_input:unknown) {
-  void _input
+export async function saveSopSettingsAction(input:unknown) {
   const auth=await requireAdmin();if(!auth.ok)return auth
-  return {ok:false as const,error:'Shop policy and standard prices are fixed. The pricing editor is no longer available.'}
+  const parsed=shopHoursSchema.safeParse(input)
+  if(!parsed.success)return {ok:false as const,error:'Choose at least one working day and valid opening and closing times within the same day. Closing must be after opening.'}
+  try {
+    const settings=await loadSopSettings()
+    if(!settings.configured || settings.offline)return {ok:false as const,error:'Connect to the shop database before changing shop hours.'}
+    const policy={...settings.policy,...parsed.data,workingDays:[...parsed.data.workingDays].sort((a,b)=>a-b)}
+    const result=await supabaseAdmin.from('sop_settings').update({policy,updated_at:new Date().toISOString(),updated_by:auth.userId}).eq('id',1).select('policy').single()
+    if(result.error || !result.data)return {ok:false as const,error:'Shop hours could not be saved. Reconnect and retry.'}
+    try { cacheValue('sop-settings',{...settings,policy:result.data.policy}) } catch { /* The database is authoritative; maintenance refreshes the local mirror. */ }
+    return {ok:true as const,data:result.data.policy}
+  } catch { return {ok:false as const,error:'Shop hours could not be saved. Reconnect and retry.'} }
 }
 export async function verifyStudentAction(orderId:string,approved:boolean,reason='') {
   const auth=await requireAdmin();if(!auth.ok)return auth
@@ -43,12 +66,12 @@ export async function findCollectionOrderAction(input:string) {
   const result=await (id?query.eq('id',id):query.eq(input.trim().toUpperCase().startsWith('LAN-')?'offline_ticket_number':'order_number',input.trim().toUpperCase())).maybeSingle()
   return result.error || !result.data?{ok:false as const,error:'This ticket could not be found.'}:{ok:true as const,data:result.data,qrVerified:!!id}
 }
-export async function collectOrderAction(input:{ticket:string;cashReceived?:number;manualReason?:string}) {
+export async function collectOrderAction(input:{ticket:string;confirmed:boolean;cashReceived?:number}) {
   const auth=await requireAdmin();if(!auth.ok)return auth
+  if(input?.confirmed!==true)return {ok:false as const,error:'Confirm the ticket and handover before recording collection.'}
   const found=await findCollectionOrderAction(input.ticket);if(!found.ok)return found
-  if(!found.qrVerified && (!input.manualReason || input.manualReason.trim().length<10))return {ok:false as const,error:'For manual lookup, record how the customer and ticket were verified (at least 10 characters).'}
   if(input.cashReceived!==undefined && (!Number.isFinite(input.cashReceived) || input.cashReceived<0 || input.cashReceived>999999))return {ok:false as const,error:'Enter the cash amount actually received.'}
-  const result=await supabaseAdmin.rpc('collect_sop_order',{p_order_id:found.data.id,p_cash_received:input.cashReceived ?? null,p_verification:found.qrVerified?'Signed ticket QR':'Manual: '+input.manualReason!.trim().slice(0,250),p_actor_id:auth.userId})
+  const result=await supabaseAdmin.rpc('collect_sop_order',{p_order_id:found.data.id,p_cash_received:input.cashReceived ?? null,p_verification:found.qrVerified?'Signed ticket QR':'Manual: staff confirmed ticket and handover',p_actor_id:auth.userId})
   return result.error?{ok:false as const,error:result.error.message}:{ok:true as const}
 }
 export async function recordUncollectedDisposalAction(orderId:string,confirmed:boolean) {

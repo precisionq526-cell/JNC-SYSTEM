@@ -1,8 +1,8 @@
 import type { ScannedPrinter } from '../hardware/windows-printers'
 import { printerPaperKind } from './print-plan'
 
-export function isAutomaticPrinterReady(printer: Pick<ScannedPrinter, 'status'>) {
-  return printer.status === 'idle' || printer.status === 'warming_up'
+export function isAutomaticPrinterReady(printer: Pick<ScannedPrinter, 'status'> & { isVirtual?: boolean }) {
+  return !printer.isVirtual && (printer.status === 'idle' || printer.status === 'warming_up')
 }
 export function chooseAutomaticPrinter(printers: ScannedPrinter[], options: Record<string, unknown>) {
   const color = String(options['Print Color'] ?? options['Color Mode'] ?? 'B&W').toLowerCase()

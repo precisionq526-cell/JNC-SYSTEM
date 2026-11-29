@@ -1,5 +1,5 @@
 export const ORDER_SORTS = [
-  ['dispatch', 'ATP-C · project ATC-P'], ['id', 'Order ID'], ['fifo', 'FIFO · oldest submission'], ['lifo', 'LIFO · newest submission'],
+  ['dispatch', 'ATC-P · print-shop priority'], ['id', 'Order ID'], ['fifo', 'FIFO · oldest submission'], ['lifo', 'LIFO · newest submission'],
   ['edd', 'Earliest due date'], ['ldd', 'Latest due date'], ['spt', 'Shortest processing time'], ['lpt', 'Longest processing time'], ['cpm', 'Critical Path Method'],
 ] as const
 export type OrderSort = typeof ORDER_SORTS[number][0]
@@ -25,18 +25,18 @@ export function workflowDuration(order: SortableOrder) {
   const raw = order.service_options['Workflow tasks']
   return criticalPathMinutes(typeof raw === 'string' ? JSON.parse(raw) : raw as WorkflowTask[])
 }
-export function sortOrders<T extends SortableOrder>(orders: T[], method: OrderSort): T[] {
+export function sortOrders<T extends SortableOrder>(orders: T[], method: OrderSort, now = Date.now()): T[] {
   const chronological = (a: T, b: T) => Date.parse(a.created_at) - Date.parse(b.created_at) || a.id.localeCompare(b.id)
   const due = (o: T) => o.pickupAt ? Date.parse(o.pickupAt) : null
   const duration = (o: T) => o.estimated_duration_minutes ?? 0
-  const cpm = method === 'cpm' ? new Map(orders.map(o => [o.id, workflowDuration(o)])) : null
+  const slack = (o: T) => due(o) === null ? Infinity : (due(o)! - now) / 60_000 - duration(o)
   return orders.slice().sort((a, b) => {
     let result = 0
     if (method === 'id') result = a.order_number.localeCompare(b.order_number, undefined, { numeric: true })
     else if (method === 'lifo') result = Date.parse(b.created_at) - Date.parse(a.created_at)
     else if (method === 'edd' || method === 'ldd') { const x = due(a), y = due(b); result = x === null ? y === null ? 0 : 1 : y === null ? -1 : method === 'edd' ? x - y : y - x }
     else if (method === 'spt' || method === 'lpt') result = (duration(a) - duration(b)) * (method === 'spt' ? 1 : -1)
-    else if (method === 'cpm') result = cpm!.get(b.id)! - cpm!.get(a.id)!
+    else if (method === 'cpm') result = slack(a) - slack(b)
     else if (method === 'dispatch') result = (a.dispatch?.position ?? 0) - (b.dispatch?.position ?? 0)
     return result || chronological(a, b)
   })

@@ -16,6 +16,7 @@ import { observeWindowsPrint, type PrintEvidence } from './windows-job-monitor'
 import { canAttemptPrint } from './printer-readiness'
 import { printEnginePath } from './print-setup'
 import { isAutomaticPrinterReady } from './automatic-printer'
+import { scheduledProductionGate, walkInProductionReservedHour } from '@/lib/queue/scheduled-production'
 
 export interface PrintRequest { requestId: string; orderId: string; fileId: string; printerName: string; side?: PrintSide; manualCopy?: number; reverseBacks?: boolean; reprintOf?: string }
 export interface PrintReceipt { requestId: string; orderId: string; fileId: string; printerName: string; pages: number[]; copies: number; paper: string; side: PrintSide; manualCopy: number; submittedAt: string; warning: string | null; evidence?: PrintEvidence }
@@ -27,13 +28,13 @@ export async function sendOrderToPrinter(input: PrintRequest): Promise<PrintRece
 
 // Server-only worker entry point. A browser cannot supply or impersonate this
 // actor: the HTTP print endpoint calls only sendOrderToPrinter.
-export async function sendAutomaticOrderToPrinter(input: PrintRequest, actorId: string) {
+export async function sendAutomaticOrderToPrinter(input: PrintRequest, actorId: string, canDispatch: () => boolean) {
   const actor = await supabaseAdmin.from('profiles').select('role').eq('id', actorId).maybeSingle()
   if (actor.error || actor.data?.role !== 'admin') throw Error('Automatic printing requires an active administrator. Sign in to the shop dashboard with an administrator account.')
-  return sendAuthorizedPrint(input, actorId, true)
+  return sendAuthorizedPrint(input, actorId, true, canDispatch)
 }
 
-async function sendAuthorizedPrint(input: PrintRequest, actorId: string, automatic = false): Promise<PrintReceipt> {
+async function sendAuthorizedPrint(input: PrintRequest, actorId: string, automatic = false, canDispatch = () => true): Promise<PrintReceipt> {
   if (!input || !isUuid(input.requestId) || !isUuid(input.orderId) || !isUuid(input.fileId)
     || typeof input.printerName !== 'string' || input.printerName.length > 256
     || !['all', 'front', 'back'].includes(input.side ?? 'all')
@@ -56,6 +57,15 @@ async function sendAuthorizedPrint(input: PrintRequest, actorId: string, automat
   const printer = snapshot.printers.find(printer => printer.name === input.printerName)
   if (!printer || !canAttemptPrint(printer)) throw new Error('Select an available installed printer. Resolve its offline, paper, jam or paused status first.')
   if (automatic && !isAutomaticPrinterReady(printer)) throw new Error('The printer is no longer idle. Automatic printing will wait for an available printer.')
+  if (!input.reprintOf && payment.data.status !== 'processing') {
+    if (payment.data.service_options?.['Transaction Type'] === 'schedule') {
+      const reason = await scheduledProductionGate()
+      if (reason) throw new Error(reason)
+      if (printer.status !== 'idle') throw new Error('Choose an idle compatible printer to start this scheduled order.')
+    } else if (await walkInProductionReservedHour()) {
+      throw new Error('The final hour before closing is reserved for scheduled production.')
+    }
+  }
   const printerCapacity = snapshot.printers.filter(canAttemptPrint).length
   const rendered = await getOrderPrintPdf(input.orderId, input.fileId)
   const document = await PDFDocument.load(rendered.pdf)
@@ -84,11 +94,15 @@ async function sendAuthorizedPrint(input: PrintRequest, actorId: string, automat
     if (['accepted', 'printing', 'failed'].includes(observed.state)) throw new Error('The previous job is still in Windows. Resolve or cancel it before reprinting.')
   }
   // The reservation validates dispatch/capacity while the order stays in Confirm Print.
+  // Rendering and driver discovery can take time. Recheck the saved mode before
+  // reserving a new job; jobs already reserved/submitted finish normally.
+  if (automatic && !canDispatch()) throw new Error('Printing mode changed. This file was not sent; review it using the current printing controls.')
   const runKey = createHash('sha256').update(JSON.stringify([input.orderId, input.fileId, plan.side, plan.manualCopy, input.reprintOf ?? null])).digest('hex')
   const claim = await supabaseAdmin.rpc('claim_order_print', { p_request_id: input.requestId, p_order_id: input.orderId, p_file_id: input.fileId,
     p_printer: printer.name, p_run_key: runKey, p_actor_id: actorId, p_side: plan.side, p_manual_copy: plan.manualCopy, p_reprint_of: input.reprintOf ?? null,
     ...(Number(contract.data) >= 2 ? { p_printer_capacity: printerCapacity } : {}) })
-  if (claim.error) throw new Error(/first eligible order/.test(claim.error.message)
+  if (claim.error) throw new Error(claim.error.code === '23505'
+    ? 'This file already has a print attempt. Check its original Windows queue and use Nothing printed / printer jam to recover unprinted pages before sending it again.' : /first eligible order/.test(claim.error.message)
     ? 'The database still enforces the old dispatch order. Run this package\'s UPDATE DATABASE.sql (workflow version 5), then print your selected order. This file has not been sent.' : /All ready printer slots are occupied/.test(claim.error.message)
     ? 'An older database printer-slot check is blocking this idle queue. Run the included UPDATE DATABASE.sql (workflow version 4), then retry. This file has not been sent.' : claim.error.message)
     const result = await submitPrintOnce(folder, input.requestId, fingerprint, async () => {

@@ -14,6 +14,8 @@ await db.exec(base.slice(0, base.indexOf('-- REALTIME CONFIG')))
 await db.exec((await fs.readFile('supabase/migrations/20260529_mg1_hardware_failover.sql', 'utf8')).replace(/^ALTER PUBLICATION.*$/gm, ''))
 for (const file of ['20261012_live_data_integrity.sql','20261025_sop_operations.sql','20261027_verified_print_workflow.sql','20261027170000_multi_printer_dispatch.sql','20261028090000_staff_print_completion.sql','20261029090000_printer_queue_readiness.sql','20261029110000_staff_selected_print_dispatch.sql','20261029130000_printing_lane_output_confirmation.sql']) await db.exec(await fs.readFile('supabase/migrations/' + file, 'utf8'))
 const migration = await fs.readFile('supabase/migrations/20261103090000_cloud_ordering.sql', 'utf8')
+const alignment = await fs.readFile('supabase/migrations/20261108090000_order_lifecycle_alignment.sql', 'utf8')
+const qmsFormulas = await fs.readFile('supabase/migrations/20261129090000_qms_formulas.sql', 'utf8')
 await db.exec(migration)
 const service = (await db.query("SELECT id FROM services WHERE slug='printing'")).rows[0].id
 async function order(patch = {}) {
@@ -56,7 +58,7 @@ workerCode=workerCode.replace("'nodemailer'",JSON.stringify(dataUrl('export defa
   .replace("'qrcode'",JSON.stringify(dataUrl('export default {toBuffer:async()=>new Uint8Array([1,2,3])}')))
   .replace("'@/lib/supabase/admin'",JSON.stringify(dataUrl('export const supabaseAdmin=globalThis.__cloudEmailDb')))
   .replace("'@/lib/sop/pickup-token'",JSON.stringify(dataUrl('export const pickupToken=id=>id+".synthetic-signature"')))
-  .replace("'@/lib/kiosk/ticket-email'",JSON.stringify(dataUrl('export const {canEmailTicket,canEmailReady,DEFAULT_TICKET_SENDER,ticketEmailContent,readyEmailContent}=globalThis.__cloudEmailRules')))
+  .replace("'@/lib/kiosk/ticket-email'",JSON.stringify(dataUrl('export const {canEmailTicket,canEmailReady,canEmailReceived,DEFAULT_TICKET_SENDER,ticketEmailContent,readyEmailContent,receivedEmailContent}=globalThis.__cloudEmailRules')))
 const worker=await import(dataUrl(workerCode))
 test('migration is repeatable, keeps existing pricing, and leaves shared email activation explicit', async () => {
   const rates = (await db.query('SELECT pricing FROM sop_settings WHERE id=1')).rows[0].pricing
@@ -128,4 +130,87 @@ test('real shared email worker rechecks payment, sends once, and records ambiguo
   const held=await order();orders.set(held,{...(await db.query('SELECT * FROM orders WHERE id=$1',[held])).rows[0],payment_method:'gcash',is_paid:false})
   await worker.runCloudTicketEmails(held)
   assert.equal((await jobs(held))[0].status,'cancelled')
+})
+
+test('alignment migration is repeatable and receipts enqueue before payment approval without mailing old edits',async()=>{
+  await db.exec(alignment);await db.exec(alignment)
+  const old=await order()
+  await db.query("UPDATE orders SET created_at='2020-01-01',admin_notes='Old record' WHERE id=$1",[old])
+  assert.equal((await jobs(old)).find(job=>job.kind==='received').status,'cancelled')
+  for(const [method,transaction,source] of [['gcash','walk-in','online'],['cash','schedule','online'],['cash','walk-in','kiosk']]){
+    const id=await order({method,transaction,source})
+    assert.equal((await jobs(id)).find(job=>job.kind==='received').status,'queued')
+    assert.equal((await jobs(id)).some(job=>job.kind==='ticket'),false)
+    await db.query("UPDATE orders SET admin_notes='Unrelated edit' WHERE id=$1",[id])
+    assert.equal((await jobs(id)).filter(job=>job.kind==='received').length,1)
+  }
+})
+
+test('the shared receipt worker sends pending orders once with no pickup QR or reserved order number',async()=>{
+  globalThis.__cloudSmtp.sendMail=async message=>{sent.push(message);return {accepted:['synthetic@example.test']}}
+  const id=await order({method:'gcash'}),record=(await db.query('SELECT * FROM orders WHERE id=$1',[id])).rows[0]
+  orders.set(id,record)
+  await worker.runCloudTicketEmails(id);await worker.runCloudTicketEmails(id)
+  const messages=sent.filter(message=>message.messageId==='<jnc-received-'+id+'@jnc.local>')
+  assert.equal(messages.length,1);assert.match(messages[0].subject,/Order received/)
+  assert.equal(messages[0].attachments.length,0);assert.ok(!messages[0].text.includes(record.order_number))
+  assert.match(messages[0].text,/awaiting staff verification/)
+})
+
+test('shared pickup email is sent once after staff completion while the order awaits pickup',async()=>{
+  const id = await order()
+  async function readOrder() {
+    orders.set(id,(await db.query('SELECT * FROM orders WHERE id=$1',[id])).rows[0])
+  }
+  const pickupEmails = () => sent.filter(message=>message.messageId === '<jnc-ready-'+id+'@jnc.local>')
+  await readOrder()
+  await worker.runCloudTicketEmails(id)
+  assert.equal(pickupEmails().length,0)
+  await db.query("UPDATE orders SET status='completed',completed_at=now() WHERE id=$1",[id])
+  await readOrder()
+  await worker.runCloudTicketEmails(id)
+  await worker.runCloudTicketEmails(id)
+  assert.equal(pickupEmails().length,1)
+  assert.match(pickupEmails()[0].text,/ready for pickup/)
+  assert.equal((await jobs(id)).find(job=>job.kind==='ready').status,'sent')
+})
+
+test('history starts after pickup while ready orders remain active',async()=>{
+  const id=await order({paid:true})
+  await db.query("UPDATE orders SET status='completed',completed_at=now() WHERE id=$1",[id])
+  assert.equal((await db.query('SELECT * FROM list_order_history($1,0,50)',[id])).rows.length,0)
+  await db.query("UPDATE orders SET status='collected',collected_at=now() WHERE id=$1",[id])
+  assert.equal((await db.query('SELECT * FROM list_order_history($1,0,50)',[id])).rows.length,1)
+})
+
+test('QMS migration is repeatable and public submission enforces selected pages and the Manila pickup date',async()=>{
+  await db.exec(qmsFormulas)
+  await db.exec(qmsFormulas)
+  await db.exec("UPDATE sop_settings SET policy=jsonb_set(policy,'{enforceHours}','false'); UPDATE orders SET status='cancelled' WHERE status IN ('pending','queued')")
+  await db.query("INSERT INTO service_options(service_id,name,option_type,default_value,choices,is_required) VALUES($1,'Copies','number','1',NULL,true),($1,'Paper Size','select','A4','[\"A4\"]',true) ON CONFLICT DO NOTHING",[service])
+  const submit = async (count, copies, transaction = 'walk-in', pickup = null) => {
+    const id = randomUUID(), rate = 3
+    const quote = {version:1, paper:'A4', copies, student:false, total:count*copies*rate, expiresAt:new Date(Date.now()+3600000).toISOString(),
+      pages:Array.from({length:count},(_,i)=>({fileIndex:0,page:i+1,category:'bw',textCoverage:0,imageCoverage:0})),finishing:[]}
+    const meta = {serviceId:service,source:'online',serviceOptions:{Copies:copies,'Paper Size':'A4','Transaction Type':transaction,...(pickup?{'Pickup At':pickup}:{})},pricingQuote:quote}
+    const files = [{file_name:'fixture.pdf',file_type:'application/pdf',file_size:10,storage_bucket:'order-files',storage_path:id+'/fixture.pdf',metadata:{pageCount:count}}]
+    return (await db.query('SELECT commit_order_submission($1,$1,$2,$3) AS receipt',[id,JSON.stringify(meta),JSON.stringify(files)])).rows[0].receipt
+  }
+  await assert.rejects(submit(31,1),/30 selected pages/)
+  const today = (await db.query("SELECT (now() AT TIME ZONE 'Asia/Manila')::date::text AS date")).rows[0].date
+  await assert.rejects(submit(1,1,'schedule',today+'T19:00:00+08:00'),/starting tomorrow/)
+  const first = await submit(30,2)
+  await submit(2,1)
+  assert.equal(first.totalPrice,180)
+  assert.equal((await db.query('SELECT next_sop_order() AS first')).rows[0].first,first.orderId)
+  const admin = randomUUID()
+  await db.query('INSERT INTO auth.users(id) VALUES($1)',[admin])
+  await db.query("INSERT INTO profiles(id,role) VALUES($1,'admin')",[admin])
+  await assert.rejects(db.query("SELECT save_queue_algorithm('walk-in','lifo',$1)",[admin]),/always use FIFO/)
+  await db.query("SELECT save_queue_algorithm('schedule','cpm',$1)",[admin])
+  await db.exec("UPDATE orders SET status='cancelled' WHERE status IN ('pending','queued')")
+  const short = await order({transaction:'schedule',paid:true}), long = await order({transaction:'schedule',paid:true})
+  await db.query("UPDATE orders SET estimated_duration_minutes=2,service_options=service_options||jsonb_build_object('Pickup At',now()+interval '1 day 10 minutes') WHERE id=$1",[short])
+  await db.query("UPDATE orders SET estimated_duration_minutes=10,service_options=service_options||jsonb_build_object('Pickup At',now()+interval '1 day 15 minutes') WHERE id=$1",[long])
+  assert.equal((await db.query('SELECT next_sop_order() AS first')).rows[0].first,long)
 })

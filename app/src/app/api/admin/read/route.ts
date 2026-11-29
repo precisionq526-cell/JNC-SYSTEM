@@ -20,7 +20,7 @@ type ReadResponse = { ok: boolean; error?: string }
 type ReadHandler = (params: URLSearchParams) => Promise<ReadResponse>
 
 const reads: Record<string, ReadHandler> = {
-  analytics: () => getAdminAnalyticsAction(),
+  analytics: params => getAdminAnalyticsAction(params.get('date') ?? new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Manila' })),
   dashboard: () => getAdminDashboardAction(),
   hardware: () => getAdminHardwareSnapshotAction(),
   health: () => checkAdminDataHealthAction(),

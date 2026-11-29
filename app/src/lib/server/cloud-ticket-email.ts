@@ -3,10 +3,10 @@ import nodemailer from 'nodemailer'
 import QRCode from 'qrcode'
 import { supabaseAdmin } from '@/lib/supabase/admin'
 import { pickupToken } from '@/lib/sop/pickup-token'
-import { canEmailTicket, canEmailReady, DEFAULT_TICKET_SENDER, ticketEmailContent, readyEmailContent, type EmailOrder } from '@/lib/kiosk/ticket-email'
+import { canEmailTicket, canEmailReady, canEmailReceived, DEFAULT_TICKET_SENDER, ticketEmailContent, readyEmailContent, receivedEmailContent, type EmailOrder } from '@/lib/kiosk/ticket-email'
 
 interface CloudEmailJob {
-  order_id: string; kind: 'ticket' | 'ready'; recipient: string; event_at: string; lease_id: string; attempts: number
+  order_id: string; kind: 'ticket' | 'ready' | 'received'; recipient: string; event_at: string; lease_id: string; attempts: number
 }
 export async function cloudTicketEmailSummary() {
   const result = await supabaseAdmin.from('cloud_ticket_emails').select('status').limit(10000)
@@ -22,7 +22,7 @@ export async function retryCloudTicketEmails() {
 }
 export async function runCloudTicketEmails(orderId?: string) {
   if (!process.env.SMTP_PASS) return
-  const claimed = await supabaseAdmin.rpc('claim_cloud_ticket_emails', { p_order_id: orderId ?? null, p_limit: orderId ? 2 : 10 })
+  const claimed = await supabaseAdmin.rpc('claim_cloud_ticket_emails', { p_order_id: orderId ?? null, p_limit: orderId ? 3 : 10 })
   if (claimed.error) throw new Error('The shared ticket email queue is unavailable.')
   for (const job of (claimed.data ?? []) as CloudEmailJob[]) {
     const update = async (values: Record<string, unknown>) => {
@@ -35,12 +35,18 @@ export async function runCloudTicketEmails(orderId?: string) {
     try {
       const found = await supabaseAdmin.from('orders').select('*').eq('id', job.order_id).maybeSingle()
       if (found.error || !found.data) throw new Error('The order could not be rechecked before email.')
-      const order = found.data as EmailOrder, ready = job.kind === 'ready'
-      const allowed = ready ? canEmailReady(order, job.event_at) : canEmailTicket(order, job.event_at)
-      const event = ready ? order.completed_at : order.ticket_released_at
-      if (!allowed || !event || Date.parse(event) !== Date.parse(job.event_at)) { await update({ status: 'cancelled' }); continue }
+      const order = found.data as EmailOrder, ready = job.kind === 'ready', received = job.kind === 'received'
+      const allowed = received ? canEmailReceived(order,job.event_at) : ready ? canEmailReady(order, job.event_at) : canEmailTicket(order, job.event_at)
+      const event = received ? order.created_at : ready ? order.completed_at : order.ticket_released_at
+      if (!allowed || !event || Date.parse(event) !== Date.parse(job.event_at)) {
+        const error = order.status === 'collected' ? 'The customer collected the order before delivery.'
+          : ready ? 'This print is no longer ready for pickup or its completion has changed.'
+          : 'The order is no longer eligible for this notification.'
+        await update({ status: 'cancelled', error })
+        continue
+      }
       if (order.customer_email?.trim() !== job.recipient) { await update({ status: 'review', error: 'The recipient changed. Confirm the address before retrying.' }); continue }
-      const qr = await QRCode.toBuffer('JNC:' + pickupToken(order.id), { width: 440, margin: 2, errorCorrectionLevel: 'M' })
+      const qr = received ? null : await QRCode.toBuffer('JNC:' + pickupToken(order.id), { width: 440, margin: 2, errorCorrectionLevel: 'M' })
       const port = Number(process.env.SMTP_PORT || 465)
       if (![465, 587].includes(port)) throw new Error('SMTP requires TLS on port 465 or 587.')
       const sender = process.env.SMTP_USER?.trim() || DEFAULT_TICKET_SENDER
@@ -48,8 +54,8 @@ export async function runCloudTicketEmails(orderId?: string) {
         auth: { user: sender, pass: process.env.SMTP_PASS.replace(/\s/g, '') }, connectionTimeout: 10000, greetingTimeout: 10000, socketTimeout: 30000 })
       attemptingDelivery = true
       const sent = await transport.sendMail({ from: { name: 'JandC Internet Cafe and Services', address: sender }, to: job.recipient,
-        messageId: '<jnc-' + job.kind + '-' + order.id + '@jnc.local>', ...(ready ? readyEmailContent(order) : ticketEmailContent(order)),
-        attachments: [{ filename: (order.offline_ticket_number || order.order_number) + '-pickup-qr.png', content: qr, contentType: 'image/png', contentDisposition: 'attachment' }] })
+        messageId: '<jnc-' + job.kind + '-' + order.id + '@jnc.local>', ...(received ? receivedEmailContent(order) : ready ? readyEmailContent(order) : ticketEmailContent(order)),
+        attachments: qr ? [{ filename: (order.offline_ticket_number || order.order_number) + '-pickup-qr.png', content: qr, contentType: 'image/png', contentDisposition: 'attachment' }] : [] })
       if (!sent.accepted.length) throw new Error('The recipient server did not accept this email.')
       await update({ status: 'sent', sent_at: new Date().toISOString(), error: null })
     } catch (error) {

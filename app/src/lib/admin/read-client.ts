@@ -35,7 +35,7 @@ function readAction<Action extends (...args: never[]) => Promise<unknown>>(
 }
 
 export function checkAdminDataHealthAction(): Promise<ReadResult<typeof Health>> { return readAction<typeof Health>('health') }
-export function getAdminAnalyticsAction(): Promise<ReadResult<typeof Analytics>> { return readAction<typeof Analytics>('analytics') }
+export function getAdminAnalyticsAction(date: string): Promise<ReadResult<typeof Analytics>> { return readAction<typeof Analytics>('analytics', { date }) }
 export function getAdminDashboardAction(): Promise<ReadResult<typeof Dashboard>> { return readAction<typeof Dashboard>('dashboard') }
 export function getAdminHardwareSnapshotAction(): Promise<ReadResult<typeof Hardware>> { return readAction<typeof Hardware>('hardware') }
 export function getAdminHistoryAction(): Promise<ReadResult<typeof History>> { return readAction<typeof History>('history') }

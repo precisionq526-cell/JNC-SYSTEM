@@ -28,9 +28,9 @@ import type { OrderSource } from '@/lib/types/database'
 import { getOrderPaymentAccountsAction } from '@/lib/actions/order-payment'
 import { validatePayment, type PaymentAccount, type PaymentMethod } from '@/lib/kiosk/payment'
 import { OrderPaymentPanel } from './order-payment-panel'
-import { validatePickupAt } from '@/lib/kiosk/pickup'
+import { firstScheduledPickupDate, validatePickupAt } from '@/lib/kiosk/pickup'
 import { getPrintQuoteAction } from '@/lib/actions/print-quote'
-import type { PrintQuote } from '@/lib/sop/pricing'
+import { walkInPageLimitError, type PrintQuote } from '@/lib/sop/pricing'
 import { PrintQuoteSummary } from './print-quote-summary'
 import {getShopAvailabilityAction} from '@/lib/actions/sop-operations'
 import {policyClock,shopHoursLabel} from '@/lib/sop/policy'
@@ -180,11 +180,13 @@ export function OrderReviewClient({
   const intakeClosed=availability!==null && (!availability.ok || !availability.accepting || !availability.configured)
   const total = draft.service.slug==='printing' ? currentQuote?.total ?? quote?.total ?? 0 : calculateKioskTotal(draft.service, draft.optionDefinitions ?? [], selectedOptions)
   const isScheduled = transactionType === 'schedule'
+  const walkInError = (currentQuote ? walkInPageLimitError(currentQuote) : null)
+    ?? (availability?.ok && availability.accepting ? availability.walkInHoursError : null)
   const file = stagedFiles[activeFile]
   const fileSummary = draft.files[activeFile]
   const printing = draft.service.slug === 'printing'
   const optionDefinitions = draft.optionDefinitions ?? []
-  const localToday = new Date().toLocaleDateString('en-CA',{timeZone:'Asia/Manila'})
+  const earliestPickupDate = firstScheduledPickupDate(quoteClock)
   const selectedPickup = pickupDate ? new Date(`${pickupDate}T${pickupTime}:00+08:00`) : null
   const updateCheckout = (changes: NonNullable<KioskOrderDraft['checkout']>) => {
     try {
@@ -218,6 +220,7 @@ export function OrderReviewClient({
     if(next!=='preview' && printing && (!currentQuote || quoteBusy)){toast.error(quoteError ?? 'Wait for the verified page quote before continuing.');return}
     if (receiptSaving) {toast.error('Wait for your receipt to finish saving.');return}
     if (optionsLoading || optionsError || editingIndex !== null) return
+    if (next === 'confirmation' && !isScheduled && walkInError) { toast.error(walkInError); return }
     if (next !== 'preview' && optionError) { toast.error(optionError); return }
     try { saveOptions(); setStep(next) } catch { toast.error('Your browser could not save the print choices. Please retry.') }
   }
@@ -262,6 +265,7 @@ export function OrderReviewClient({
     event.preventDefault()
     if(intakeClosed){toast.error(availability?.reason ?? 'Order intake is unavailable.');return}
     if(printing && (!currentQuote || quoteBusy)){toast.error('Refresh the page quote before submitting.');return}
+    if (!isScheduled && walkInError) { toast.error(walkInError); return }
     if (optionError) { toast.error(optionError); return }
     if (receiptSaving) {toast.error('Wait for your payment receipt to finish saving.');return}
     if (editingIndex !== null || optionsLoading || optionsError) return
@@ -395,15 +399,16 @@ export function OrderReviewClient({
           <h2 className="panel-heading"><Banknote size={19} /> Choose transaction type</h2>
           <p className="panel-description">Select how you’ll collect and pay for your order.</p>
           <div className="choice-grid">
-            <button type="button" className="transaction-choice" aria-pressed={!isScheduled} onClick={() => {setTransactionType('walk-in');updateCheckout({transactionType:'walk-in'})}}>
+            <button type="button" className="transaction-choice" aria-pressed={!isScheduled && !walkInError} disabled={!!walkInError} onClick={() => {setTransactionType('walk-in');updateCheckout({transactionType:'walk-in'})}}>
               <Banknote size={21} /><span><strong>Walk-in order</strong><small>Pay at pickup, or use GCash or Maya before collection.</small></span><i className="selected-indicator" aria-hidden="true" />
             </button>
             <button type="button" className="transaction-choice" aria-pressed={isScheduled} onClick={() => {setTransactionType('schedule');updateCheckout({transactionType:'schedule'})}}>
               <Smartphone size={20} /><span><strong>Scheduled order</strong><small>Choose a pickup time. Prepay at the counter or with GCash or Maya; staff approval releases your ticket.</small></span><i className="selected-indicator" aria-hidden="true" />
             </button>
           </div>
+          {walkInError && <p className="sop-closed-banner" role="status">{walkInError}</p>}
         </section>
-        <button type="button" className="button button-primary full-button" onClick={() => moveTo(isScheduled ? 'schedule' : 'confirmation')}>Continue to review <ArrowRight size={19} /></button>
+        <button type="button" className="button button-primary full-button" disabled={!isScheduled && !!walkInError} onClick={() => moveTo(isScheduled ? 'schedule' : 'confirmation')}>Continue to review <ArrowRight size={19} /></button>
         <button type="button" className="button button-outline" style={{ marginTop: 14 }} onClick={() => moveTo('preview')}><ArrowLeft size={16} /> Back</button>
       </>}
 
@@ -412,7 +417,7 @@ export function OrderReviewClient({
           <h2 className="panel-heading"><CalendarDays size={19} /> Schedule pickup</h2>
           <p className="panel-description">Pickup hours: {availability?.ok?shopHoursLabel(availability.policy):'Contact the shop for current hours'}</p>
           <div className="spec-fields">
-            <div className="field"><label htmlFor="pickup-date">Pickup date</label><input id="pickup-date" type="date" min={localToday} value={pickupDate} onChange={e => {setPickupDate(e.target.value);updateCheckout({pickupDate:e.target.value})}} required /></div>
+            <div className="field"><label htmlFor="pickup-date">Pickup date</label><input id="pickup-date" type="date" min={earliestPickupDate} value={pickupDate} onChange={e => {setPickupDate(e.target.value);updateCheckout({pickupDate:e.target.value})}} required /></div>
             <div className="field"><label htmlFor="pickup-time">Pickup time</label><input id="pickup-time" type="time" min={availability?.ok?policyClock(availability.policy.openingMinute):undefined} max={availability?.ok?policyClock(availability.policy.closingMinute):undefined} step={900} value={pickupTime} onChange={e => {setPickupTime(e.target.value);updateCheckout({pickupTime:e.target.value})}} required /></div>
           </div>
           {selectedPickup && !Number.isNaN(selectedPickup.getTime()) && <p className="selected-time">Your selected time: {selectedPickup.toLocaleString('en-PH', { timeZone:'Asia/Manila', weekday: 'long', month: 'long', day: 'numeric', hour: 'numeric', minute: '2-digit' })}</p>}
@@ -431,7 +436,11 @@ export function OrderReviewClient({
             <div className="field"><label htmlFor="customer-phone">Phone {orderSource==='online'?'(required)':'(optional)'}</label><input id="customer-phone" type="tel" autoComplete="tel" placeholder="e.g. 0912 345 6789" value={customerPhone} onChange={e => {setCustomerPhone(e.target.value);updateCheckout({customerPhone:e.target.value})}} required={orderSource==='online'} maxLength={30} disabled={isSubmitting}/></div>
           </div>
         </section>
-        {printing&&!currentQuote?<p className="sop-closed-banner">Return to preview and refresh the price before sending a payment.</p>:<OrderPaymentPanel prepay={isScheduled} prepayMinutes={availability?.ok?availability.policy.unpaidTimeoutMinutes:15} accounts={paymentAccounts} method={paymentMethod} reference={paymentReference} receipt={paymentReceipt} total={total} disabled={isSubmitting || quoteBusy || intakeClosed} onMethod={method=>{setPaymentMethod(method);updateCheckout({paymentMethod:method})}} onReference={reference=>{setPaymentReference(reference);updateCheckout({paymentReference:reference})}} onReceipt={chooseReceipt}/>}
+        {!isScheduled && walkInError
+          ? <p className="sop-closed-banner" role="alert">{walkInError} Go back to change the transaction type.</p>
+          : printing && !currentQuote
+            ? <p className="sop-closed-banner">Return to preview and refresh the price before sending a payment.</p>
+            : <OrderPaymentPanel prepay={isScheduled} prepayMinutes={availability?.ok?availability.policy.unpaidTimeoutMinutes:15} accounts={paymentAccounts} method={paymentMethod} reference={paymentReference} receipt={paymentReceipt} total={total} disabled={isSubmitting || quoteBusy || intakeClosed} onMethod={method=>{setPaymentMethod(method);updateCheckout({paymentMethod:method})}} onReference={reference=>{setPaymentReference(reference);updateCheckout({paymentReference:reference})}} onReceipt={chooseReceipt}/>}
         {orderSource==='online'&&<p className="helper-note">Your ticket number and pickup QR will be emailed to <strong>{customerEmail||'the email address entered above'}</strong> {paymentMethod==='cash'&&!isScheduled?'as soon as this order is confirmed. Payment is due at pickup.':'as soon as payment is approved.'} We will email you again when staff mark the finished order complete.</p>}
         <dl className="surface order-summary">
           <div><dt>Paper size</dt><dd>{String(selectedOptions['Paper Size'] ?? '—')}</dd></div>
@@ -447,7 +456,7 @@ export function OrderReviewClient({
         <div className="actions-row confirmation-actions">
           <button type="button" className="button button-outline" disabled={isSubmitting || receiptSaving} onClick={() => moveTo(isScheduled ? 'schedule' : 'transaction')}><ArrowLeft size={16} /> Back</button>
           <button type="button" className="button button-cancel" disabled={isSubmitting || receiptSaving} onClick={() => void handleCancel()}><X size={16} /> Cancel</button>
-          <button type="submit" className="button button-primary" disabled={isSubmitting || receiptSaving || intakeClosed || printing&&(!currentQuote||quoteBusy)}>{receiptSaving ? 'Saving receipt…' : isSubmitting ? 'Submitting…' : 'Get ticket'} <ArrowRight size={17} /></button>
+          <button type="submit" className="button button-primary" disabled={isSubmitting || receiptSaving || intakeClosed || !isScheduled && !!walkInError || printing&&(!currentQuote||quoteBusy)}>{receiptSaving ? 'Saving receipt…' : isSubmitting ? 'Submitting…' : 'Get ticket'} <ArrowRight size={17} /></button>
         </div>
       </form>}
       {expanded && file && <ExpandedPreview file={file} paperSize={paperSize} photoSize={photoSize} printMargin={Number(selectedOptions['Print margin (mm)'] ?? 0)} pageLayout={selectedOptions['Page layout'] as string | undefined} grayscale={selectedOptions['Print Color'] === 'B&W'} onClose={() => setExpanded(false)} />}

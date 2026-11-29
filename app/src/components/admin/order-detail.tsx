@@ -17,6 +17,7 @@ import { useAdminPrinters } from './use-admin-printers'
 import { verifyOrderPaymentAction } from '@/lib/actions/order-payment'
 import { CompletePrintButton, type PrintCompletion } from './complete-print-button'
 import { canAttemptPrint } from '@/lib/printing/printer-readiness'
+import { otherPrintQueue } from '@/lib/printing/manual-print-state'
 import { ReopenPrintButton } from './reopen-print-button'
 import { announceOrdersChanged } from '@/lib/admin/order-events'
 import { PrintSetupCheck } from './print-setup-check'
@@ -24,7 +25,6 @@ import { PrintSetupCheck } from './print-setup-check'
 export function AdminOrderDetail({ orderId, completedOnly = false, staffAssisted = false }: { orderId: string; completedOnly?: boolean; staffAssisted?: boolean }) {
   const load = useCallback(() => getAdminOrderDetailAction(orderId), [orderId])
   const state = useAdminData(load,5000)
-  const printers = useAdminPrinters(staffAssisted)
   const [selectedId, setSelectedId] = useState('')
   const [printerName, setPrinterName] = useState('')
   const [preview, setPreview] = useState<File | null>(null)
@@ -48,13 +48,14 @@ export function AdminOrderDetail({ orderId, completedOnly = false, staffAssisted
   const [completion, setCompletion] = useState<(PrintCompletion & {orderId: string}) | null>(null)
   const printInFlight = useRef(false)
   const data = state.data && completion?.orderId === orderId && !['completed','collected'].includes(state.data.order.status) ? { ...state.data, order: { ...state.data.order, status: completion.status, completed_at: completion.completedAt } } : state.data
+  const manualMode = data?.automaticPrinting?.mode === 'manual'
+  const manualPrinting = staffAssisted || manualMode
+  const printers = useAdminPrinters(manualPrinting)
   const done = !!data && ['completed','collected'].includes(data.order.status)
   const paymentHeld = !!data && ticketIsHeld(data.order)
   const file = data?.files.find(file => file.id === selectedId) ?? data?.files[0]
   const selectedPrinter = printers.data?.printers.find(printer => printer.name === printerName)
-    ?? printers.data?.printers.find(printer => ['idle', 'warming_up'].includes(printer.status))
-    ?? printers.data?.printers.find(canAttemptPrint)
-  const actualPrinter = staffAssisted ? `${selectedPrinter?.name ?? ''}` : ''
+  const actualPrinter = manualPrinting ? `${selectedPrinter?.name ?? ''}` : ''
   const options = JSON.stringify(data?.order.service_options ?? {})
   const manualDuplex = data && ['yes', 'true'].includes(String(data.order.service_options['Back to back']).toLowerCase()) && selectedPrinter?.supportsDuplex !== true
   const copies = Number(data?.order.service_options.Copies ?? 1)
@@ -91,11 +92,14 @@ export function AdminOrderDetail({ orderId, completedOnly = false, staffAssisted
     return { ...metadata, requestId: String(metadata.requestId ?? previous.id) } as unknown as PrintReceipt
   }
   const sideReceipt = (side: PrintSide) => receipt?.side === side ? receipt : reprints[side] ? null : savedReceipt(side)
+  const otherQueueAttempt = (side: PrintSide) => otherPrintQueue({fileId:file?.id,printerName:actualPrinter,side,manualCopy,reprintOf:reprints[side],runs:data?.printRuns ?? [],history:data?.printHistory ?? []})
+  const originalQueue = manualDuplex ? otherQueueAttempt('front') ?? otherQueueAttempt('back') : otherQueueAttempt('all')
   const displayedReceipt = receipt ?? (manualDuplex ? sideReceipt('back') ?? sideReceipt('front') : sideReceipt('all'))
   const intent = (side: PrintSide) => JSON.stringify([orderId, file?.id, actualPrinter, side, manualCopy, reverseBacks, options, reprints[side] ?? null])
   const storageKey = (side: PrintSide) => 'admin-print-request:' + intent(side)
   const submit = async (side: PrintSide) => {
     if (!data || !file || !selectedPrinter || !reviewed || !pages || paymentHeld || printInFlight.current || sideReceipt(side)) return
+    if (otherQueueAttempt(side)) { setPrintError('This file already has a print attempt on another queue. Review the original job in Nothing printed / printer jam before sending it again.'); return }
     setPrintError(null)
     try { buildPrintPlan(data.order.service_options, pages, selectedPrinter.supportsDuplex, side, manualCopy, reverseBacks) }
     catch (error) { setPrintError(error instanceof Error ? error.message : 'Invalid print settings.'); return }
@@ -132,7 +136,7 @@ export function AdminOrderDetail({ orderId, completedOnly = false, staffAssisted
     setReceipt(null); setPrintError(null); setUncertain(false); setReviewed(false); setReloaded(false)
   }
   const frontSubmitted = !!sideReceipt('front')
-  const blocked = busy || paymentBusy || paymentHeld || !!data&&(['cancelled','failed','completed','collected','finishing'].includes(data.order.status) || !!data.workflowError) || !reviewed || !preview || !pages || !selectedPrinter || !!selectedPrinter && !canAttemptPrint(selectedPrinter) || printers.data?.spoolerRunning === false || !!previewError || uncertain
+  const blocked = busy || paymentBusy || paymentHeld || !!data&&(['cancelled','failed','completed','collected','finishing'].includes(data.order.status) || !!data.workflowError) || !reviewed || !preview || !pages || !selectedPrinter || !!selectedPrinter && !canAttemptPrint(selectedPrinter) || printers.data?.spoolerRunning === false || !!previewError || uncertain || !!originalQueue
   if (!data) return <div className="admin-page"><Link href="/admin/orders">Back to orders</Link><DataStatus {...state} /></div>
   if (completedOnly && !done) return <div className="admin-page"><h1>Order still in production</h1><p>This order has not been marked complete. Check its printing status and inspect the output first.</p><Link className="button button-primary" href={'/admin/orders/'+orderId+'#print-status'}>Open Printing lane order</Link></div>
   const closed = ['cancelled','failed'].includes(data.order.status)
@@ -165,7 +169,7 @@ export function AdminOrderDetail({ orderId, completedOnly = false, staffAssisted
       {data.order.source==='online'&&data.order.customer_email&&<div className="detail-email-status"><Mail size={18}/><div><strong>Ticket email</strong><p>{data.ticketEmail?.status==='sent'?'Sent to '+data.order.customer_email:closed||data.order.status==='collected'?'No ticket email is pending for this closed order.':data.ticketEmail?.status==='review'?data.ticketEmail.error:!data.emailConfigured?'Sender setup pending. The ticket email will wait safely.':data.ticketEmail?.status==='failed'?data.ticketEmail.error:data.ticketEmail?.status==='sending'?'Sending to '+data.order.customer_email:data.ticketEmail?.status==='queued'?'Queued for '+data.order.customer_email:'The ticket and pickup QR are emailed when the ticket is released. Cash at pickup does not require payment approval.'}</p></div></div>}
     </section>}
     {!done&&!closed&&<><SopOrderChecks order={data.order} names={data.files.map(f=>f.file_name)} refresh={state.refresh} verifiedOperations={data.finishingChecks.map(check=>check.operation)} serviceSlug={data.service?.slug}/>
-    {staffAssisted&&<PrintRecovery orderId={orderId} history={data.printHistory} refresh={state.refresh}/>}</>}
+    {manualPrinting&&<PrintRecovery orderId={orderId} history={data.printHistory} refresh={state.refresh}/>}</>}
     </aside>
     <div className="order-review-grid">
       <section className="order-file-preview" id="print-preview">
@@ -180,16 +184,16 @@ export function AdminOrderDetail({ orderId, completedOnly = false, staffAssisted
         {preview && <div className="detail-paper-stage"><DocumentPreview file={preview} width={760} height={850} paperSize={String(data.order.service_options['Paper Size'] ?? 'A4')} grayscale={/b&w|black|monochrome/i.test(String(data.order.service_options['Print Color'] ?? data.order.service_options['Color Mode'] ?? 'B&W'))} onPageCount={setPages} /></div>}
       </section>
       <section className="order-print-controls" id="print-status">
-        <h2>{done?<CheckCircle2 size={18}/>:<Printer size={18} />}{done?'Completed order':staffAssisted?'Staff-assisted printing':data.printRuns.length?'Printing status & completion':'Automatic printing'}</h2>
+        <h2>{done?<CheckCircle2 size={18}/>:<Printer size={18} />}{done?'Completed order':manualMode?'Manual printing':staffAssisted?'Staff-assisted printing':data.printRuns.length?'Printing status & completion':'Automatic printing'}</h2>
         {!paymentHeld && ['pending','queued','processing','finishing'].includes(data.order.status) && (data.printRuns.length > 0 || data.printHistory.length > 0) && <CompletePrintButton orderId={orderId} onCompleted={async saved=>{setCompletion({...saved,orderId});setPrintError(null);setUncertain(false);await state.refresh()}} disabled={busy || paymentBusy} />}
         {data.workflowError && <p className="order-error" role="alert">{data.workflowError}</p>}
         {data.printRuns.map(run => <div className="order-print-receipt" key={run.id}><strong>{run.printer_name} · {done?'Saved Windows status: '+run.status:run.evidence?.state === 'submitted' ? 'Sent to printer · output check required' : run.status === 'accepted' ? 'Job submitted' : run.status === 'completed' ? 'Windows queue finished · physical output not yet confirmed' : run.status==='submitting'?'Sending to printer':run.status}</strong><p>Windows job {run.evidence?.jobId ?? 'not reported by driver'} · {timestamp(run.completed_at ?? run.accepted_at)}</p>{run.error && (done?<details><summary>Original Windows monitoring log</summary><p>{run.error}</p></details>:<p role="alert">{run.error}</p>)}
-          {staffAssisted&&!done&&!closed&&run.file_id===file?.id && run.printer_name===actualPrinter && ['unknown','failed','cancelled'].includes(run.status) && <button type="button" className="order-secondary-button" disabled={busy} onClick={()=>{setReprints({[run.side as PrintSide]:run.id});setUncertain(false);setReviewed(false);setReceipt(null);setPrintError(null);setUnconfirmedRequest(null)}}>I inspected the queue and sheets · prepare a reviewed reprint</button>}
+          {manualPrinting&&!done&&!closed&&run.file_id===file?.id && run.printer_name===actualPrinter && ['unknown','failed','cancelled'].includes(run.status) && <button type="button" className="order-secondary-button" disabled={busy} onClick={()=>{setReprints({[run.side as PrintSide]:run.id});setUncertain(false);setReviewed(false);setReceipt(null);setPrintError(null);setUnconfirmedRequest(null)}}>I inspected the queue and sheets · prepare a reviewed reprint</button>}
         </div>)}
-        {!done&&!!data.printRuns.length && <p>This order stays in the Printing lane until staff inspect every ordered page, copy and finishing task. Then click Mark as complete above to move it to Complete orders.</p>}
+        {!done&&!!data.printRuns.length && <p>This order stays in the Printing lane until staff inspect every ordered page, copy and finishing task. Then click Mark as complete above to move it to Ready for pickup.</p>}
         {!done&&!closed&&<>
         {closed?<p className="detail-closed-notice">Printing is unavailable for this closed request.</p>:paymentHeld&&<p className="admin-payment-hold">Printing is on hold. {orderHoldReason(data.order)}.</p>}
-        {!staffAssisted?<div className="order-automatic-status" role="status">
+        {!manualPrinting?<div className="order-automatic-status" role="status">
           <p>The system chooses an available compatible printer and sends released files automatically. No printer selection or print confirmation is needed.</p>
           {data.automaticPrinting?.enabled===false&&<p className="admin-payment-hold">Automatic printing is initializing on this server. Keep the dashboard running while it connects.</p>}
           {data.automaticPrinting?.computerName&&<p className="helper-note">Print server: <strong>{data.automaticPrinting.computerName}</strong></p>}
@@ -205,7 +209,7 @@ export function AdminOrderDetail({ orderId, completedOnly = false, staffAssisted
           <p className="helper-note">Busy printers are checked again automatically. If a previous attempt is uncertain, inspect its queue and sheets before using recovery.</p>
           <Link className="order-secondary-button" href={'/admin/orders/'+orderId+'/manual-print'}>Staff-assisted printing & recovery</Link>
         </div>:<>
-        <p><Link href={'/admin/orders/'+orderId+'#print-status'}>Back to automatic print status</Link></p>
+        {manualMode ? <p>Manual printing is enabled in <Link href="/admin/settings">Settings</Link>. Choose a printer and review each file before confirming.</p> : <p><Link href={'/admin/orders/'+orderId+'#print-status'}>Back to automatic print status</Link></p>}
         <p>Review every page and the saved specifications. Pages are fitted to the selected paper.</p>
         <dl className="text-sm mb-4 space-y-2">{Object.entries({ 'Paper Size': 'A4', 'Print Color': 'B&W', 'Back to back': 'No', 'Pages to print': 'All', Copies: 1 }).map(([name, fallback]) => {
           const value = data.order.service_options[name] ?? (name === 'Print Color' ? data.order.service_options['Color Mode'] : undefined)
@@ -217,8 +221,11 @@ export function AdminOrderDetail({ orderId, completedOnly = false, staffAssisted
         {printers.data?.spoolerRunning === false && <p className="order-error" role="alert">The Windows print spooler is stopped. Run Fix Printer Setup.bat on the shop server, then refresh printers.</p>}
         <label className="order-control">Printer<select value={actualPrinter} disabled={busy} onChange={event => setPrinterName(event.target.value)}><option value="">Choose a printer</option>
           {printers.data?.printers.map(printer => <option key={printer.name} value={printer.name} disabled={!canAttemptPrint(printer)}>{printer.name} · {printer.status==='idle'?'Windows queue idle':printer.status==='unknown'?'readiness unverified':printer.status}</option>)}</select></label>
+        {!selectedPrinter && <p role="status">Select the printer connected to this PC. Manual mode does not choose a queue for you.</p>}
         {!printers.data?.printers.length && !printers.loading && <p>No physical printer was found on this PC.</p>}
         {selectedPrinter && <p>{selectedPrinter.supportsColor === true ? 'Color supported' : selectedPrinter.supportsColor === false ? 'Black & white printer' : 'Color support not reported yet'} · {selectedPrinter.supportsDuplex === true ? 'Automatic two-sided printing' : selectedPrinter.supportsDuplex === false ? 'Manual two-sided printing' : 'Two-sided support not reported yet'}</p>}
+        {selectedPrinter && <p className="helper-note">Connection: {selectedPrinter.portName || 'Not reported'} · Driver: {selectedPrinter.driverName || 'Not reported'}. Similar printer names can use different USB or network connections.</p>}
+        {originalQueue && <div className="order-error" role="alert"><p>This file was already sent to <strong>{originalQueue}</strong>. Selecting another printer does not move that Windows job.</p><a href="#print-recovery" onClick={() => { const panel=document.getElementById('print-recovery'); if(panel instanceof HTMLDetailsElement)panel.open=true }}>Review original job & recover unprinted pages</a></div>}
         {printers.data?.refreshing && <p className="helper-note">Updating printer details in the background. The selected printer is checked again before sending.</p>}
         {selectedPrinter && <p className="helper-note">Windows queue status is reported by the driver. Check that the printer is connected and loaded with paper before confirming.{selectedPrinter.status==='unknown'?' Readiness is unverified; you can attempt printing to this installed queue.':''}{selectedPrinter.issues.length?' Driver reports: '+selectedPrinter.issues.join('; '):''}</p>}
         <label className="order-check"><input type="checkbox" checked={reviewed} disabled={!pages || busy} onChange={event => setReviewed(event.target.checked)} />I checked this file’s pages, paper size, color, sides and copies.</label>
@@ -234,10 +241,10 @@ export function AdminOrderDetail({ orderId, completedOnly = false, staffAssisted
         </div> : <button className="order-primary-button" disabled={blocked || !!sideReceipt('all')} onClick={() => void submit('all')}>Confirm Print · selected file · {copies} {copies === 1 ? 'copy' : 'copies'}</button>}
         {busy && <p role="status">Submitting this file to Windows printing…</p>}
         {printError && <p className="order-error" role="alert">{printError}</p>}
-        {displayedReceipt && <div className="order-print-receipt" role="status"><strong>Already submitted to {displayedReceipt.printerName}</strong><p>Pages {displayedReceipt.pages.join(', ')} · {displayedReceipt.paper} · {displayedReceipt.copies} {displayedReceipt.copies === 1 ? 'copy' : 'copies'}{displayedReceipt.side !== 'all' && ' · ' + displayedReceipt.side + ' sides'}</p><p>{timestamp(displayedReceipt.submittedAt)}. Refreshing this page will not send another print.</p>{displayedReceipt.warning && <p>{displayedReceipt.warning}</p>}</div>}
+        {displayedReceipt && <div className="order-print-receipt" role="status"><strong>Sent to Windows queue: {displayedReceipt.printerName}</strong><p>Pages {displayedReceipt.pages.join(', ')} · {displayedReceipt.paper} · {displayedReceipt.copies} {displayedReceipt.copies === 1 ? 'copy' : 'copies'}{displayedReceipt.side !== 'all' && ' · ' + displayedReceipt.side + ' sides'}</p><p>{timestamp(displayedReceipt.submittedAt)}. Windows accepted the request; check that paper actually prints. Refreshing this page will not send another print.</p><p>If nothing prints, open <a href="#print-recovery" onClick={() => { const panel=document.getElementById('print-recovery'); if(panel instanceof HTMLDetailsElement)panel.open=true }}>Nothing printed / printer jam</a> to inspect the original job and recover unprinted pages.</p>{displayedReceipt.warning && <p>{displayedReceipt.warning}</p>}</div>}
         {(displayedReceipt || uncertain) && <button className="order-secondary-button" disabled={busy} onClick={allowNewRequest}>{uncertain ? 'I checked the queue and sheets · prepare a new request' : 'Prepare another print of this file'}</button>}
         <h3>Windows printer queue</h3><DataStatus {...jobs} />
-        {jobs.data?.map(job => <div className="windows-print-job" key={job.id}><strong>Job {job.id} · {job.document}</strong><p>{job.status} · {job.printedPages}/{job.pages} pages · {timestamp(job.submittedAt)}</p></div>)}
+        {jobs.data?.map(job => <div className="windows-print-job" key={job.id}><strong>Job {job.id} · {job.document}</strong><p>{!job.status || job.status === 'Normal' ? 'Waiting in Windows queue' : job.status} · {job.pages > 0 ? `${job.printedPages}/${job.pages} pages reported` : 'Page count not reported'} · {timestamp(job.submittedAt)}</p><p>Queued or spooling does not confirm paper output. If this job stays here without printing, check this queue’s connection before using recovery.</p></div>)}
         {actualPrinter && jobs.data?.length === 0 && <p>No jobs are currently waiting in this printer’s Windows queue. Completed jobs may disappear from this list.</p>}
         </>}
         </>}

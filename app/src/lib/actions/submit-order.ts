@@ -5,7 +5,7 @@ import { supabaseAdmin } from '@/lib/supabase/admin'
 import { hasServiceRoleConfig } from '@/lib/supabase/env-server'
 import { loadQueueSnapshot } from '@/lib/queue/queue-service'
 import { pickupDeadline } from '@/lib/queue/scheduling'
-import type { GGCMetrics } from '@/lib/queue/ggc-model'
+import { walkInPickupEstimate, type TandemMetrics } from '@/lib/queue/tandem-model'
 import { createClient } from '@/lib/supabase/server'
 import type { OrderSource, OrderStatus } from '@/lib/types/database'
 import { isUuid } from '@/lib/utils/uuid'
@@ -22,11 +22,11 @@ import { isCloudDeployment } from '@/lib/server/deployment'
 import { ticketSigningKey } from '@/lib/sop/pickup-token'
 import type { PreparedPdf } from '@/lib/printing/prepared-pdf'
 import { loadSopSettings } from '@/lib/sop/settings-server'
-import { intakeAvailability, requiresPrepayment } from '@/lib/sop/policy'
+import { intakeAvailability, requiresPrepayment, walkInHoursError } from '@/lib/sop/policy'
 import { filesFingerprint } from '@/lib/sop/quote-fingerprint'
 import { orderHoldReason, ticketIsHeld, type SopOrder } from '@/lib/sop/workflow'
 import { pickupToken } from '@/lib/sop/pickup-token'
-import type { PrintQuote } from '@/lib/sop/pricing'
+import { walkInPageLimitError, type PrintQuote } from '@/lib/sop/pricing'
 import {bufferSubmission,readBufferedOrder,findBufferedNumber} from '@/lib/sop/offline-buffer'
 import { queueReleasedTicket } from '@/lib/server/ticket-email'
 import type { EmailOrder } from '@/lib/kiosk/ticket-email'
@@ -63,7 +63,7 @@ export interface SubmitOrderResult {
 
 type Receipt = Required<Pick<SubmitOrderResult, 'orderId' | 'orderNumber' | 'queueNumber' | 'totalPrice' | 'createdAt' | 'estimatedDurationMinutes' | 'serviceName'>>
 
-async function receiptResult(receipt: Receipt, order:SopOrder & {status:OrderStatus;completed_at?:string|null}, offline=false): Promise<SubmitOrderResult> {
+async function receiptResult(receipt: Receipt, order:SopOrder & {status:OrderStatus;completed_at?:string|null;started_at?:string|null}, offline=false): Promise<SubmitOrderResult> {
   const paymentMethod=recordedPaymentMethod(order)
   if(ticketIsHeld(order))return {
     ok:true,offline,orderId:receipt.orderId,totalPrice:receipt.totalPrice,createdAt:receipt.createdAt,
@@ -71,15 +71,24 @@ async function receiptResult(receipt: Receipt, order:SopOrder & {status:OrderSta
     paymentMethod,paymentStatus:'pending-verification',isPaid:false,status:order.status,
     estimatedWaitMinutes:null,waitEstimateLabel:orderHoldReason(order)!,holdReason:orderHoldReason(order)!,
   }
-  const snapshot = offline ? null : await loadQueueSnapshot().catch(() => null)
-  const planned = snapshot?.plan.find(row => row.id === receipt.orderId)
-  return { ok: true, offline, ...receipt, pickupToken:pickupToken(receipt.orderId), estimatedCompletionAt:planned?.estimatedCompletionMinutes == null ? null : new Date(Date.now()+planned.estimatedCompletionMinutes*60000).toISOString(),paymentMethod,paymentStatus:order.is_paid?'approved':'unpaid',isPaid:order.is_paid===true,status:order.status,completedAt:order.completed_at,
-    estimatedWaitMinutes: planned?.estimatedWaitMinutes ?? null,
-    waitEstimateLabel: offline ? 'Saved locally. Live status and processing resume after reconnection.' : !snapshot?.settings.isConfigured ? 'Queue setup unavailable' : snapshot.settings.activeServers === 0
-      ? 'Queue paused - waiting for staff' : planned?.estimatedWaitMinutes == null
-        ? 'Wait estimate unavailable' : 'About ' + planned.estimatedWaitMinutes + ' min before processing' }
+  const active = ['pending', 'queued', 'processing', 'finishing'].includes(order.status)
+  const timing = !offline && active && !requiresPrepayment(order.service_options ?? {}) ? await walkInTiming(order.started_at) : {}
+  return { ok: true, offline, ...receipt, pickupToken:pickupToken(receipt.orderId), ...timing, paymentMethod,paymentStatus:order.is_paid?'approved':'unpaid',isPaid:order.is_paid===true,status:order.status,completedAt:order.completed_at,
+    ...(offline ? {waitEstimateLabel:'Saved locally. Live status and processing resume after reconnection.'} : {}) }
 }
 
+async function walkInTiming(startedAt?: string | null) {
+  const snapshot = await loadQueueSnapshot('walk-in').catch(() => null)
+  if (!snapshot?.settings.isConfigured || snapshot.settings.activeServers === 0) {
+    return { estimatedCompletionAt: null, estimatedWaitMinutes: null, waitEstimateLabel: snapshot?.settings.activeServers === 0 ? 'Queue paused - waiting for staff' : 'Wait estimate unavailable' }
+  }
+  const wait = snapshot.metrics.averageWaitQueueMinutes
+  return {
+    estimatedCompletionAt: walkInPickupEstimate(Date.parse(snapshot.updatedAt), snapshot.metrics, startedAt),
+    estimatedWaitMinutes: wait == null ? null : startedAt ? 0 : Math.ceil(wait),
+    waitEstimateLabel: wait == null ? 'Wait estimate unavailable' : startedAt ? 'Your order is in service.' : 'About ' + Math.ceil(wait) + ' min of queue waiting',
+  }
+}
 // The random submission/order ID is a private polling handle. A pending response never
 // includes an order/queue number, even on retry or when a client changes its payment choice.
 export async function getOrderReleaseAction(orderId:string):Promise<SubmitOrderResult> {
@@ -129,7 +138,7 @@ export async function submitOrderFormAction(formData: FormData): Promise<SubmitO
   // An absent RPC must stop submission before any file upload or database write.
   const contract = await supabaseAdmin.rpc('kiosk_data_contract_version').abortSignal(AbortSignal.timeout(7000))
   if(contract.error && (!contract.error.code || /fetch|network|abort|timeout/i.test(contract.error.message))){
-    try{const local=await bufferSubmission(formData,meta);return receiptResult({orderId:local.id,orderNumber:local.order_number,queueNumber:local.queue_entries[0].queue_number,totalPrice:local.total_price,createdAt:local.created_at,estimatedDurationMinutes:local.estimated_duration_minutes ?? 0,serviceName:local.services.name},local,true)}catch(error){return {ok:false,error:error instanceof Error?error.message:'Your files remain in the browser. Retry when the server reconnects.'}}
+    try{const local=await bufferSubmission(formData,meta);try{queueReleasedTicket(local as EmailOrder)}catch{/* Retry after reconnection. */}return receiptResult({orderId:local.id,orderNumber:local.order_number,queueNumber:local.queue_entries[0].queue_number,totalPrice:local.total_price,createdAt:local.created_at,estimatedDurationMinutes:local.estimated_duration_minutes ?? 0,serviceName:local.services.name},local,true)}catch(error){return {ok:false,error:error instanceof Error?error.message:'Your files remain in the browser. Retry when the server reconnects.'}}
   }
   if (contract.error || contract.data !== 3) return { ok: false, error: contract.error?.code === 'PGRST202' || !contract.error ? SETUP_ERROR : 'Database connection unavailable. Your files remain saved for retry.' }
 
@@ -150,8 +159,12 @@ export async function submitOrderFormAction(formData: FormData): Promise<SubmitO
   const studentProof = formData.get('studentProof')
   if (formData.getAll('studentProof').length > 1 || studentProof && !(studentProof instanceof File)) return {ok:false,error:'Attach one student ID proof.'}
   const sop = await loadSopSettings()
-  const availability = intakeAvailability(sop.policy)
+  const now = new Date()
+  const availability = intakeAvailability(sop.policy, now)
   if (!availability.accepting) return {ok:false,error:availability.reason}
+  const scheduled = requiresPrepayment(meta.serviceOptions)
+  const hoursError = scheduled ? null : walkInHoursError(sop.policy, now)
+  if (hoursError) return {ok:false,error:hoursError}
   if (formData.getAll('paymentReceipt').length > 1 || proof && !(proof instanceof File)) return {ok:false,error:'Attach one payment receipt.'}
   const paymentMethod = meta.payment?.method ?? 'cash'
   const paymentError = validatePayment(paymentMethod, meta.payment?.reference, proof instanceof File ? proof : null, await onlineWalletAccounts())
@@ -175,6 +188,8 @@ export async function submitOrderFormAction(formData: FormData): Promise<SubmitO
     const actual = await Promise.all((files as File[]).map(async f=>({name:f.name,hash:createHash('sha256').update(Buffer.from(await f.arrayBuffer())).digest('hex')})))
     const pricingOptions = Object.fromEntries(Object.entries(meta.serviceOptions).filter(([key])=>!['Transaction Type','Pickup At','Pickup Date','Pickup Time'].includes(key)))
     if (filesFingerprint(actual,pricingOptions,quote.student)!==quote.fingerprint) return {ok:false,error:'Files or print choices changed. Refresh the quote before paying.'}
+    const pageLimitError = scheduled ? null : walkInPageLimitError(quote)
+    if (pageLimitError) return {ok:false,error:pageLimitError}
     if (studentProof) return {ok:false,error:'Student discounts and ID uploads are no longer accepted. Refresh the standard-price quote.'}
     meta.pricingQuote=quote; meta.totalPrice=quote.total; verifiedFiles=hashes
   }
@@ -187,7 +202,7 @@ export async function submitOrderFormAction(formData: FormData): Promise<SubmitO
   }
   if (!files.length && !['id-picture','scanning'].includes(svc.data.slug)) return { ok:false,error:'At least one file is required.' }
   const pickupAt = pickupDeadline(meta.serviceOptions)
-  const pickupError = meta.serviceOptions['Transaction Type'] === 'schedule' ? validatePickupAt(pickupAt,Date.now(),sop.policy) : null
+  const pickupError = scheduled ? validatePickupAt(pickupAt,Date.now(),sop.policy) : null
   if (pickupError) return {ok:false,error:pickupError}
   if (pickupAt) meta.serviceOptions['Pickup At'] = pickupAt
   const auth = await createClient()
@@ -247,11 +262,11 @@ export async function submitOrderFormAction(formData: FormData): Promise<SubmitO
   }
 }
 
-export async function getQueueTelemetryAction(fallbackServiceMinutes?: number): Promise<{
-  metrics: GGCMetrics | null; activeQueueLength: number | null; queueConfigured: boolean; error?: string
+export async function getQueueTelemetryAction(): Promise<{
+  metrics: TandemMetrics | null; activeQueueLength: number | null; queueConfigured: boolean; error?: string
 }> {
   try {
-    const snapshot = await loadQueueSnapshot(fallbackServiceMinutes)
+    const snapshot = await loadQueueSnapshot('walk-in')
     return { metrics: snapshot.metrics, activeQueueLength: snapshot.orders.length, queueConfigured: snapshot.settings.isConfigured }
   } catch (error) {
     return { metrics: null, activeQueueLength: null, queueConfigured: false, error: error instanceof Error ? error.message : 'Queue data unavailable' }
@@ -315,6 +330,7 @@ export async function getOrderTrackingAction(orderId: string): Promise<{
   error?: string
   status?: OrderStatus
   estimatedWaitMinutes?: number | null
+  estimatedCompletionAt?: string | null
   waitEstimateLabel?: string
   completedAt?: string | null
   isPaid?: boolean
@@ -333,15 +349,8 @@ export async function getOrderTrackingAction(orderId: string): Promise<{
   if (['completed', 'collected', 'cancelled', 'failed'].includes(data.status)) {
     return { ok: true, status: data.status as OrderStatus, estimatedWaitMinutes: null, completedAt: data.completed_at, isPaid:data.is_paid }
   }
-  try {
-    const snapshot = await loadQueueSnapshot()
-    const planned = snapshot.plan.find(row => row.id === orderId)
-    return { ok: true, status: data.status as OrderStatus, isPaid:data.is_paid, estimatedWaitMinutes: planned?.estimatedWaitMinutes ?? null,
-      waitEstimateLabel: !snapshot.settings.isConfigured ? 'Queue setup unavailable' : snapshot.settings.activeServers === 0 ? 'Queue paused - waiting for staff' : planned?.estimatedWaitMinutes == null
-        ? 'Wait estimate unavailable' : `About ${planned?.estimatedWaitMinutes} min before processing`, completedAt: data.completed_at }
-  } catch {
-    return { ok: true, status: data.status as OrderStatus, isPaid:data.is_paid, estimatedWaitMinutes: null, waitEstimateLabel: 'Wait estimate temporarily unavailable', completedAt: data.completed_at }
-  }
+  const timing = requiresPrepayment(data.service_options) ? {} : await walkInTiming(data.started_at)
+  return { ok: true, status: data.status as OrderStatus, isPaid:data.is_paid, ...timing, completedAt: data.completed_at }
 }
 
 export async function getOrderTrackingByNumberAction(orderNumber: string) {

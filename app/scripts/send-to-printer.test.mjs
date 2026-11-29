@@ -31,7 +31,7 @@ const dependencies = {
     return {requestId:input.requestId,printerName:input.printerName,jobId:['unknown','submitted'].includes(state.evidenceState) ? undefined : 17,state:state.evidenceState || 'accepted',...(state.evidenceState==='submitted'?{engine:'sumatra',exitCode:0}:{}),completionSource:state.evidenceState === 'completed' ? 'windows-event-307' : null};
   }`),
   '@/lib/admin/require-admin': moduleUrl(`export async function requireAdmin() { return { ok: true, userId: 'test-admin' }; }`),
-  '@/lib/supabase/admin': moduleUrl(`export const supabaseAdmin = { rpc:async(name,args)=>{const state=globalThis.printSubmissionTest;state.rpc.push({name,args});state.events.push(name);return {data:name==='print_workflow_version'?(state.workflowVersion??6):1,error:name==='print_workflow_version'?state.contractError:name==='claim_order_print'?state.claimError:null}},from: table => ({ select(){return this},eq(){return this},async maybeSingle(){const state=globalThis.printSubmissionTest;return {data:table==='order_print_runs'?{id:state.auditEvents[0]?.id,printer_name:'Test printer',created_at:new Date().toISOString()}:state.payment || {status:'pending',is_paid:false,payment_method:'cash'},error:state.paymentError || null}},upsert: async event => {
+  '@/lib/supabase/admin': moduleUrl(`export const supabaseAdmin = { rpc:async(name,args)=>{const state=globalThis.printSubmissionTest;state.rpc.push({name,args});state.events.push(name);return {data:name==='print_workflow_version'?(state.workflowVersion??6):1,error:name==='print_workflow_version'?state.contractError:name==='claim_order_print'?state.claimError:null}},from: table => ({ select(){return this},eq(){return this},async maybeSingle(){const state=globalThis.printSubmissionTest;return {data:table==='profiles'?{role:'admin'}:table==='order_print_runs'?{id:state.auditEvents[0]?.id,printer_name:'Test printer',created_at:new Date().toISOString()}:state.payment || {status:'pending',is_paid:false,payment_method:'cash'},error:state.paymentError || null}},upsert: async event => {
     globalThis.printSubmissionTest.auditEvents.push(event); return { error: null };
   } }) };`),
   '@/lib/hardware/windows-printers': moduleUrl(`export async function scanWindowsPrinters(options) {
@@ -47,6 +47,7 @@ const dependencies = {
   '@/lib/kiosk/payment': moduleUrl(await transpile('src/lib/kiosk/payment.ts')),
   './print-plan': planUrl,
   './printer-readiness': moduleUrl(await transpile('src/lib/printing/printer-readiness.ts')),
+  '@/lib/queue/scheduled-production': moduleUrl('export const scheduledProductionGate=async()=>null; export const walkInProductionReservedHour=async()=>false'),
   './print-setup': moduleUrl((await transpile('src/lib/printing/print-setup.ts')).replace("import 'server-only';",'')),
   './automatic-printer': moduleUrl((await transpile('src/lib/printing/automatic-printer.ts')).replace("'./print-plan'",JSON.stringify(planUrl))),
   './print-ledger': ledgerUrl,
@@ -55,7 +56,7 @@ const dependencies = {
 }
 let source = (await transpile('src/lib/printing/send-to-printer.ts')).replace("import 'server-only';", '')
 for (const [name, replacement] of Object.entries(dependencies)) source = source.replace("'" + name + "'", JSON.stringify(replacement))
-const { sendOrderToPrinter } = await import(moduleUrl(source))
+const { sendOrderToPrinter, sendAutomaticOrderToPrinter } = await import(moduleUrl(source))
 
 async function fixture(t) {
   const runtime = await fs.mkdtemp(path.join(os.tmpdir(), 'kiosk-print-submission-test-'))
@@ -88,6 +89,22 @@ test('one-copy submissions across new browser IDs call the print engine and reco
   assert.equal(receipt.copies, 1)
 })
 
+test('a mode change during automatic preflight stops before reservation and manual printing still works',async t=>{
+  const {request,state}=await fixture(t)
+  await assert.rejects(()=>sendAutomaticOrderToPrinter(request,'test-admin',()=>false),/Printing mode changed/)
+  assert.equal(state.renders,1);assert.equal(state.printCalls.length,0)
+  assert.equal(state.rpc.some(call=>['claim_order_print','begin_order_print'].includes(call.name)),false)
+  await sendOrderToPrinter(request)
+  assert.equal(state.printCalls.length,1)
+})
+
+test('a duplicate database print attempt explains recovery and cannot reach the print engine',async t=>{
+  const {request,state}=await fixture(t)
+  state.claimError={code:'23505',message:'duplicate key value violates unique constraint order_print_runs_run_key_key'}
+  await assert.rejects(()=>sendOrderToPrinter(request),/original Windows queue.*recover unprinted pages/)
+  assert.equal(state.printCalls.length,0)
+})
+
 test('existing receipts protect an already-printed order before accessing the print engine', async t => {
   const { runtime, request, state } = await fixture(t)
   const folder = path.join(runtime, 'print-receipts')
@@ -98,6 +115,15 @@ test('existing receipts protect an already-printed order before accessing the pr
   assert.deepEqual(await sendOrderToPrinter({ ...request, requestId: randomUUID() }), receipt)
   assert.equal(state.printCalls.length, 0); assert.equal(state.auditEvents.length, 0)
   assert.equal(state.scans, 0); assert.equal(state.renders, 0)
+})
+
+test('a software output queue cannot start production or reach rendering and spooling',async t=>{
+  const {request,state}=await fixture(t)
+  state.printers=[{name:request.printerName,status:'idle',isVirtual:true}]
+  await assert.rejects(()=>sendOrderToPrinter(request),/Select an available installed printer/)
+  assert.equal(state.renders,0)
+  assert.equal(state.printCalls.length,0)
+  assert.equal(state.rpc.some(call=>['claim_order_print','begin_order_print'].includes(call.name)),false)
 })
 
 test('a deliberate reprint is sent once even when two tabs request it together', async t => {

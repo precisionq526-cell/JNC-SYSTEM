@@ -65,6 +65,19 @@ test('software drivers are separated without filtering physical printer names', 
   ]))
   assert.deepEqual(printers.filter(printer => !printer.isVirtual).map(printer => printer.name), ['Epson PDF office'])
 })
+
+test('protected software queues remain virtual with generic driver and port metadata', () => {
+  for (const name of ['OneNote (Desktop) - Protected', 'OneNote - Protected', 'Microsoft Print to PDF - Protected', 'Microsoft XPS Document Writer', 'Adobe PDF']) {
+    for (const metadata of [{}, { DriverName: 'Microsoft IPP Class Driver', PortName: 'WSD-software' }]) {
+      const [printer] = parseWindowsPrinterOutput(JSON.stringify({ Name: name, WindowsStatus: 'Normal', ...metadata }))
+      assert.equal(printer.isVirtual, true, name)
+      assert.equal(canAttemptPrint(printer), false, name)
+    }
+  }
+  const [physical] = parseWindowsPrinterOutput(JSON.stringify({ Name: 'EPSON office - Protected', DriverName: 'Microsoft IPP Class Driver', PortName: 'WSD-physical', WindowsStatus: 'Normal' }))
+  assert.equal(physical.isVirtual, false)
+  assert.equal(canAttemptPrint(physical), true)
+})
 test('invalid discovery output fails instead of creating phantom devices', () => {
   for (const output of ['not json', '["Printer"]', '[{}]', '{"printers":[]}', '[{"Name":"A"},{"Name":"A"}]']) {
     assert.throws(() => parseWindowsPrinterOutput(output))

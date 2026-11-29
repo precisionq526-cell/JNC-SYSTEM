@@ -16,7 +16,7 @@ const runtime = await fs.mkdtemp(path.join(os.tmpdir(),'jnc-checkout-'))
 const prior = Object.fromEntries(['KIOSK_RUNTIME_PATH','SMTP_USER','SMTP_PASS'].map(key=>[key,process.env[key]]))
 process.env.KIOSK_RUNTIME_PATH = runtime
 process.env.SMTP_USER = 'sender@example.test'; process.env.SMTP_PASS = 'synthetic-test-credential'
-const state = { admin:false, orders:[], sent:[], failure:null, sendGate:null, discoveryCalls:0 }
+const state = { admin:false, orders:[], sent:[], failure:null, sendGate:null, discoveryCalls:0, cloud:false, afterResponse:[], cloudSends:[] }
 globalThis.__checkoutMail = state
 globalThis.__checkoutCloud = { from() {
   let id, since, dateField='ticket_released_at', status
@@ -29,6 +29,8 @@ const url=code=>'data:text/javascript;base64,'+Buffer.from(code).toString('base6
 const overrides=new Map([
   [path.resolve('src/lib/supabase/admin.ts'),url('export const supabaseAdmin=globalThis.__checkoutCloud;')],
   [path.resolve('src/lib/admin/require-admin.ts'),url('export async function requireAdmin(){return globalThis.__checkoutMail.admin?{ok:true,userId:"test-admin"}:{ok:false,error:"Unauthorized"}}')],
+  [path.resolve('src/lib/server/deployment.ts'),url('export const isCloudDeployment=()=>globalThis.__checkoutMail.cloud; export const sharedOrdersEnabled=isCloudDeployment')],
+  [path.resolve('src/lib/server/cloud-ticket-email.ts'),url('export async function runCloudTicketEmails(id){globalThis.__checkoutMail.cloudSends.push(id)}; export const cloudTicketEmailSummary=async()=>({queued:0,sent:0,failed:0}); export const retryCloudTicketEmails=async()=>{}')],
 ])
 async function moduleUrl(file) {
   const resolved=path.resolve(file)
@@ -38,7 +40,8 @@ async function moduleUrl(file) {
   for(const match of [...code.matchAll(/(?:from\s*|import\s*\()(['"])([^'"]+)\1/g)]) {
     const spec=match[2];if(spec.startsWith('node:'))continue
     let replacement
-    if(spec==='nodemailer')replacement=url(`export default {createTransport(){return {close(){},async sendMail(message){const state=globalThis.__checkoutMail;if(state.sendGate)await state.sendGate;if(state.failure)throw state.failure;state.sent.push(message);return {accepted:[message.to],messageId:'test-accepted'}}}}};`)
+    if(spec==='next/server')replacement=url('export const after=callback=>globalThis.__checkoutMail.afterResponse.push(callback)')
+    else if(spec==='nodemailer')replacement=url(`export default {createTransport(){return {close(){},async sendMail(message){const state=globalThis.__checkoutMail;if(state.sendGate)await state.sendGate;if(state.failure)throw state.failure;state.sent.push(message);return {accepted:[message.to],messageId:'test-accepted'}}}}};`)
     else if(spec.startsWith('@/')||spec.startsWith('.')){let target=spec.startsWith('@/')?path.resolve('src',spec.slice(2)):path.resolve(path.dirname(resolved),spec);if(!path.extname(target))target+='.ts';replacement=await moduleUrl(target)}
     else replacement=pathToFileURL(require.resolve(spec)).href
     code=code.replaceAll(match[1]+spec+match[1],JSON.stringify(replacement))
@@ -52,6 +55,7 @@ const walletRules=await load('src/lib/kiosk/wallet-settings.ts')
 const walletActions=await load('src/lib/actions/wallet-settings.ts')
 const mail=await load('src/lib/server/ticket-email.ts')
 const {canEmailTicket,ticketEmailContent,canEmailReady,readyEmailContent}=await load('src/lib/kiosk/ticket-email.ts')
+const {canEmailReceived,receivedEmailContent}=await load('src/lib/kiosk/ticket-email.ts')
 const {readPickupToken}=await load('src/lib/sop/pickup-token.ts')
 const {cachedValue,cacheValue}=await load('src/lib/sop/local-store.ts')
 after(async()=>{
@@ -62,6 +66,31 @@ after(async()=>{
   await fs.rm(runtime,{recursive:true,force:true})
 })
 const approved=()=>({id:randomUUID(),source:'online',customer_email:'customer@example.test',customer_name:'Customer <script>',order_number:'ORD-20261026-001',ticket_released_at:new Date(Date.now()+1000).toISOString(),status:'pending',is_paid:true,payment_method:'gcash',student_status:'none',service_options:{}})
+
+test('cloud placement wakes durable mail after the response even before payment approval and without a customer page',async()=>{
+  const order={...approved(),is_paid:false,ticket_released_at:null,created_at:new Date().toISOString()}
+  state.cloud=true
+  try {
+    mail.queueReleasedTicket(order)
+    assert.equal(state.afterResponse.length,1)
+    assert.equal(state.cloudSends.length,0,'SMTP must not block the order response')
+    await state.afterResponse.shift()()
+    assert.deepEqual(state.cloudSends,[order.id])
+  } finally { state.cloud=false }
+})
+
+test('staff completion wakes shared pickup email by ID after the response without a second order lookup',async()=>{
+  const id = randomUUID()
+  state.cloud = true
+  state.cloudSends.length = 0
+  try {
+    await mail.queueOrderReady(id)
+    assert.equal(state.afterResponse.length,1)
+    assert.deepEqual(state.cloudSends,[])
+    await state.afterResponse.shift()()
+    assert.deepEqual(state.cloudSends,[id])
+  } finally { state.cloud = false }
+})
 
 test('online contact details are required and email recipients cannot inject additional addresses',()=>{
   assert.match(contact.contactError('online','','',''),/full name/)
@@ -247,4 +276,40 @@ test('cash pickup and approved-wallet flows each produce one placement email and
     await mail.queueOrderTicket(order.id);await mail.queueOrderReady(order.id);await mail.runTicketEmailWorker({discover:false})
     assert.equal(state.sent.length,2)
   }
+})
+
+test('new cash, wallet, scheduled and kiosk requests receive one acknowledgement before any required approval',async()=>{
+  for(const [method,transaction,source] of [['cash','walk-in','online'],['gcash','walk-in','online'],['cash','schedule','online'],['cash','walk-in','kiosk']]){
+    const order={...approved(),source,created_at:new Date(Date.now()+1000).toISOString(),payment_method:method,is_paid:false,service_options:{'Transaction Type':transaction}}
+    state.orders=[order];state.sent=[];state.failure=null
+    const scans=state.discoveryCalls
+    mail.queueReleasedTicket(order)
+    await waitFor(()=>mail.receivedEmailState(order.id)?.status==='sent')
+    assert.equal(state.discoveryCalls,scans)
+    const receipt=state.sent.find(message=>message.messageId==='<jnc-received-'+order.id+'@jnc.local>')
+    assert.ok(receipt);assert.match(receipt.subject,/Order received/);assert.equal(receipt.attachments.length,0)
+    if(method!=='cash'||transaction==='schedule'){
+      assert.equal(mail.ticketEmailState(order.id),null)
+      assert.ok(!receipt.text.includes(order.order_number));assert.match(receipt.text,/awaiting staff verification/)
+    }
+    mail.queueReleasedTicket(order);await mail.runTicketEmailWorker({discover:false})
+    assert.equal(state.sent.filter(message=>message.messageId===receipt.messageId).length,1)
+  }
+})
+
+test('receipt recovery survives restart, excludes old orders and escapes customer text',async()=>{
+  const order={...approved(),created_at:new Date(Date.now()+1000).toISOString(),payment_method:'gcash',is_paid:false}
+  const since=new Date(Date.now()-1000).toISOString()
+  assert.equal(canEmailReceived(order,since),true)
+  assert.equal(canEmailReceived({...order,created_at:'2020-01-01T00:00:00Z'},since),false)
+  assert.equal(canEmailReceived({...order,customer_email:null},since),false)
+  assert.doesNotMatch(receivedEmailContent(order).html,/<script>/);assert.match(receivedEmailContent(order).html,/&lt;script&gt;/)
+  state.orders=[order];state.sent=[];process.env.SMTP_PASS=''
+  mail.queueReleasedTicket(order);await mail.runTicketEmailWorker({discover:false})
+  assert.equal(mail.receivedEmailState(order.id).status,'queued')
+  globalThis.sopDatabase.close();delete globalThis.sopDatabase
+  process.env.SMTP_PASS='synthetic-test-credential'
+  await mail.runTicketEmailWorker({discover:false})
+  assert.equal(mail.receivedEmailState(order.id).status,'sent')
+  assert.equal(state.sent.filter(message=>message.messageId.startsWith('<jnc-received-')).length,1)
 })

@@ -3,10 +3,10 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import {createHash} from 'node:crypto'
 import {cachedValue,localDatabase,runtimePath} from './local-store'
-import {intakeAvailability} from './policy'
+import {intakeAvailability, requiresPrepayment, walkInHoursError} from './policy'
 import {loadSopSettings} from './settings-server'
 import {filesFingerprint} from './quote-fingerprint'
-import {quotePages,type PrintQuote} from './pricing'
+import {quotePages, walkInPageLimitError, type PrintQuote} from './pricing'
 import {encodePaymentNotes,paymentReceiptMatches,validatePayment,type OrderPayment} from '@/lib/kiosk/payment'
 import { configuredWalletAccounts } from '@/lib/server/wallet-settings'
 import { contactError } from '@/lib/kiosk/contact'
@@ -49,6 +49,9 @@ export async function bufferSubmission(form:FormData,meta:SubmitOrderMeta):Promi
   const pickup=pickupDeadline(options),pickupError=options['Transaction Type']==='schedule'?validatePickupAt(pickup,Date.now(),settings.policy):null
   if(pickupError)throw Error(pickupError)
   if(!['walk-in','schedule'].includes(String(options['Transaction Type'])))throw Error('Choose the transaction type.')
+  const scheduled = requiresPrepayment(options)
+  const hoursError = scheduled ? null : walkInHoursError(settings.policy)
+  if (hoursError) throw new Error(hoursError)
   const quoteRow=typeof meta.quoteId==='string'?localDatabase().prepare('SELECT payload,expires_at FROM quotes WHERE id=?').get(meta.quoteId):null
   if(!quoteRow || Date.parse(String(quoteRow.expires_at))<Date.now())throw Error('Refresh the print quote before submitting.')
   const {quote,hashes}=JSON.parse(String(quoteRow.payload)) as {quote:PrintQuote;hashes:{name:string;hash:string;pageCount:number}[]}
@@ -57,6 +60,8 @@ export async function bufferSubmission(form:FormData,meta:SubmitOrderMeta):Promi
   const actual=await Promise.all(files.map(async f=>({name:f.name,hash:createHash('sha256').update(Buffer.from(await f.arrayBuffer())).digest('hex')})))
   const pricingOptions=Object.fromEntries(Object.entries(options).filter(([key])=>!['Transaction Type','Pickup At','Pickup Date','Pickup Time'].includes(key)))
   if(filesFingerprint(actual,pricingOptions,quote.student)!==quote.fingerprint)throw Error('Files or options changed. Refresh the quote.')
+  const pageLimitError = scheduled ? null : walkInPageLimitError(quote)
+  if (pageLimitError) throw new Error(pageLimitError)
   if(quotePages(quote.pages,pricingOptions,quote.student,settings.pricing).total!==quote.total)throw Error('The cached shop prices changed. Refresh the quote.')
   const proof=form.get('paymentReceipt'),method=meta.payment?.method ?? 'cash'
   if(form.get('studentProof'))throw Error('Student discounts and ID uploads are no longer accepted. Refresh the standard-price quote.')

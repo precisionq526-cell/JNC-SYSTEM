@@ -11,7 +11,7 @@ export interface ShopPolicy {
   uncollectedHours: number
 }
 export const DEFAULT_SHOP_POLICY: ShopPolicy = {
-  intakeState: 'online', enforceHours: true, openingMinute: 480, closingMinute: 1080,
+  intakeState: 'online', enforceHours: true, openingMinute: 420, closingMinute: 1140,
   workingDays: [1, 2, 3, 4, 5, 6], completionBufferMinutes: 2,
   dispatchMode: 'walkins-first', unpaidTimeoutMinutes: 15, uncollectedHours: 48,
 }
@@ -39,6 +39,12 @@ export function intakeAvailability(policy: ShopPolicy, now = new Date()) {
   }
   return { accepting: true, reason: 'Accepting orders' }
 }
+
+export function walkInHoursError(policy: ShopPolicy, now = new Date()): string | null {
+  if (!policy.enforceHours || manilaClock(now).minute < policy.closingMinute - 60) return null
+  return 'The final hour before closing is reserved for scheduled orders. Choose Scheduled order or return during walk-in hours.'
+}
+
 export function requiresPrepayment(options: Record<string, unknown>) { return options['Transaction Type'] === 'schedule' }
 export function canExpireUnpaid(order: { is_paid: boolean; status: string; payment_expires_at?: string | null; customer_notes?: string | null }, now = Date.now()) {
   // A receipt can represent money already transferred. Never expire it while staff review it.

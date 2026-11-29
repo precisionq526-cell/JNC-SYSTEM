@@ -6,7 +6,7 @@ import { BarChart3, CalendarDays, CheckCircle2, Clock3, Cog, FileText, Printer }
 
 import { timestamp } from '@/lib/admin/display'
 import type { Order, OrderStatus } from '@/lib/types/database'
-import type { GGCMetrics } from '@/lib/queue/ggc-model'
+import type { TandemMetrics } from '@/lib/queue/tandem-model'
 
 import {type PaymentRecord} from '@/lib/kiosk/payment'
 import {ticketIsHeld as awaitingOnlinePayment} from '@/lib/sop/workflow'
@@ -18,7 +18,8 @@ export const STATUS_LABELS: Record<OrderStatus, string> = {
 
 export function StatusBadge({ status, history = false }: { status: OrderStatus; history?: boolean }) {
   const Icon = status === 'completed' ? CheckCircle2 : status === 'processing' ? Printer : Clock3
-  return <span className="ref-status" data-status={status}><Icon size={17} />{history && status === 'collected' ? 'Collected / archived' : STATUS_LABELS[status]}</span>
+  const label = history && status === 'completed' ? 'Completed' : history && status === 'collected' ? 'Collected / archived' : STATUS_LABELS[status]
+  return <span className="ref-status" data-status={status}><Icon size={17} />{label}</span>
 }
 
 export function compactSpecs(options: Order['service_options']) {
@@ -26,7 +27,7 @@ export function compactSpecs(options: Order['service_options']) {
     options?.Copies ? `${options.Copies} ${Number(options.Copies) === 1 ? 'copy' : 'copies'}` : null].filter(Boolean).join(' · ') || 'Specifications not recorded'
 }
 
-export function QueueMetrics({ metrics }: { metrics?: GGCMetrics }) {
+export function QueueMetrics({ metrics }: { metrics?: TandemMetrics }) {
   const minutes = (n: number | null | undefined) => n != null && Number.isFinite(n) ? `${n.toFixed(1)} min` : 'Unavailable'
   return <div className="ref-queue-metrics">
     {([
@@ -47,14 +48,19 @@ export function OrderTimeline({ order, estimate }: { order: Pick<Order, 'created
   </div>
 }
 
-export function OrderProgressAction({ order, refresh, disabled }: { order: Pick<Order, 'id' | 'order_number' | 'status'> & PaymentRecord & { services?: { slug: string } | null }; refresh: () => Promise<void>; disabled?: boolean }) {
+export function OrderProgressAction({ order, refresh, disabled, onCollect }: { order: Pick<Order, 'id' | 'order_number' | 'status'> & PaymentRecord & { services?: { slug: string } | null }; refresh: () => Promise<void>; disabled?: boolean; onCollect?: () => void }) {
   const held = awaitingOnlinePayment(order)
   const terminal = ['completed','collected'].includes(order.status)
+  if (terminal) return <>
+    <p className="ref-completion-badge"><CheckCircle2 size={17}/>{order.status === 'completed' ? 'Ready for pickup' : 'Completed'}</p>
+    {order.status === 'completed' && <span className={`ref-payment-tag ${order.is_paid ? 'paid' : ''}`}>{order.is_paid ? 'Paid' : 'Unpaid'}</span>}
+    {order.status === 'completed' && onCollect && <button type="button" className="button button-primary" disabled={disabled} onClick={onCollect}>Mark as done</button>}
+  </>
   const serving = order.status === 'processing' || order.status === 'finishing'
   const printService = !order.services || ['printing','id-picture'].includes(order.services.slug)
-  return <div>{['completed','collected'].includes(order.status)&&<p className="ref-completion-badge"><CheckCircle2 size={17}/>Marked complete</p>}<Link className="ref-stage-action" href={'/admin/orders/' + order.id + (['completed','collected'].includes(order.status) ? '/completed#completed-order' : held ? '#payment-review' : serving ? '#print-status' : '#print-preview')}>
-    {terminal ? <CheckCircle2 size={21} /> : <Printer size={21} />}
-    {terminal ? 'View completed order' : held ? 'Review request' : serving ? 'View printing status' : 'View order status'}
+  return <div><Link className="ref-stage-action" href={'/admin/orders/' + order.id + (held ? '#payment-review' : serving ? '#print-status' : '#print-preview')}>
+    <Printer size={21} />
+    {held ? 'Review request' : serving ? 'View printing status' : 'View order status'}
   </Link>{serving && printService && !held && <CompletePrintButton orderId={order.id} onCompleted={refresh} disabled={disabled} />}</div>
 }
 

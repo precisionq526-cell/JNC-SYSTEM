@@ -11,6 +11,7 @@ import { useSessionJson } from '@/lib/kiosk/use-session-json'
 import { getOrderReleaseAction } from '@/lib/actions/submit-order'
 import { formatCurrency } from '@/lib/utils/format'
 import type { OrderStatus } from '@/lib/types/database'
+import { PickupCountdown } from './pickup-countdown'
 
 export function OrderQueueClient({
   ticketStorageKey,
@@ -36,10 +37,10 @@ export function OrderQueueClient({
   const [isPaid,setIsPaid] = useState(false)
   const [notified, setNotified] = useState(false)
   useEffect(() => {
-    if (process.env.NEXT_PUBLIC_KIOSK_CLOUD !== '1' || !ticket?.orderId || ticket.kind === 'payment-pending') return
+    if (process.env.NEXT_PUBLIC_KIOSK_CLOUD !== '1' || !ticket?.orderId || !ticket.synced || ticket.offline) return
     // Awaited by its own HTTP handler; SMTP never blocks ticket display.
     void fetch('/api/order/ticket-email', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ orderId: ticket.orderId }) }).catch(() => {})
-  }, [ticket?.orderId, ticket?.kind, liveStatus])
+  }, [ticket?.orderId, ticket?.kind, ticket?.synced, ticket?.offline, liveStatus])
 
   useEffect(() => {
     if (!ticket?.orderId || !ticket.synced) return
@@ -123,7 +124,7 @@ export function OrderQueueClient({
   </div>
   if(isPendingPayment(ticket))return null
   const waitMinutes = hasLiveUpdate ? liveWait : ticket.estimatedWaitMinutes
-  const waitLabel = waitMinutes === null ? liveWaitLabel ?? ticket.waitEstimateLabel ?? 'Wait estimate unavailable' : `~${waitMinutes} minutes before processing`
+  const waitLabel = liveWaitLabel ?? ticket.waitEstimateLabel ?? (waitMinutes === null ? 'Wait estimate unavailable' : `~${waitMinutes} minutes of queue waiting`)
   return (
     <div className="ticket-screen">
       <div className="ticket-success"><CheckCircle2 size={29} /></div>
@@ -135,8 +136,8 @@ export function OrderQueueClient({
         <p className="ticket-label">Your order number</p>
         <p className="ticket-code">{ticket.orderNumber}</p>
         {qr && <div className="sop-ticket-qr"><Image src={qr} alt="Signed ticket QR for pickup verification" width={180} height={180} unoptimized/><p>Show this QR at the counter when collecting your prints.</p></div>}
-        {ticket.estimatedCompletionAt && !ready && !collected && !closed && <p className="ticket-note">Estimated completion: {new Date(ticket.estimatedCompletionAt).toLocaleString('en-PH',{timeZone:'Asia/Manila',month:'short',day:'numeric',hour:'numeric',minute:'2-digit'})}. Estimates may change.</p>}
-        <div className="ticket-wait"><span>{ready || collected ? 'Order status' : 'Estimated wait time'}</span><strong>{collected?'Collected':ready ? 'Ready to collect' : closed ? liveStatus : trackingError ? 'Latest estimate unavailable' : waitLabel}</strong></div>
+        {ticket.transactionType !== 'schedule' && !trackingError && !ticket.offline && ticket.estimatedCompletionAt && !ready && !collected && !closed && <PickupCountdown pickupAt={ticket.estimatedCompletionAt} />}
+        {(ready || collected || closed || ticket.transactionType !== 'schedule') && <div className="ticket-wait"><span>{ready || collected || closed ? 'Order status' : 'Estimated queue wait'}</span><strong>{collected?'Collected':ready ? 'Ready to collect' : closed ? liveStatus : trackingError ? 'Latest estimate unavailable' : waitLabel}</strong></div>}
         <p className="ticket-note">Keep this number to track your order. Return to the tracking page anytime to check its status.</p>
         {ticket.paymentMethod && <p className="ticket-payment">{isPaid?'Payment verified and approved':ticket.paymentMethod==='cash'?'Payment due at pickup':'Payment confirmation unavailable'}</p>}
         {ticket.pickupAt && <p className="ticket-note">Pickup: {new Date(ticket.pickupAt).toLocaleString('en-PH',{timeZone:'Asia/Manila',month:'short',day:'numeric',hour:'numeric',minute:'2-digit'})}</p>}

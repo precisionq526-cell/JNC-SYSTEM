@@ -9,6 +9,8 @@ require.extensions['.ts'] = (module, filename) => module._compile(ts.transpileMo
 const { computeGGCMetrics, sampleMoments, interArrivalMinutes, queueRefreshMilliseconds } = require('../src/lib/queue/ggc-model.ts')
 const { computeMG1Metrics } = require('../src/lib/queue/mg1-model.ts')
 const { pickupDeadline, atcPriority, rankWaitingJobs, planQueue } = require('../src/lib/queue/scheduling.ts')
+const { computeTandemMetrics, hourlyTraffic, walkInPickupEstimate } = require('../src/lib/queue/tandem-model.ts')
+const { sortOrders } = require('../src/lib/queue/order-sort.ts')
 const input = { arrivalRatePerMinute: .1, averageServiceMinutes: 5, arrivalScv: 1, serviceScv: 1, serverCount: 1 }
 const now = Date.parse('2026-09-29T02:00:00Z')
 const settings = { activeServers: 1, atcLookahead: 2, pagePenalty: 0, maxWaitMinutes: 60 }
@@ -63,18 +65,49 @@ test('walk-ins preserve FCFS even when a newer job is shorter', () => {
   const ranked = rankWaitingJobs([job('new', 1, { serviceMinutes: 1 }), job('old', 0, { serviceMinutes: 30 })], settings, now)
   assert.deepEqual(ranked.map(row => row.job.id), ['old', 'new'])
 })
-test('urgent pickup moves ahead of walk-ins; a future pickup waits', () => {
+test('walk-ins keep FIFO precedence even when a scheduled pickup is urgent', () => {
   const jobs = [job('walk'), job('urgent', 1, { dueAt: new Date(now + 3 * 60_000).toISOString() }), job('future', 2, { dueAt: new Date(now + 60 * 60_000).toISOString() })]
-  assert.deepEqual(rankWaitingJobs(jobs, settings, now).map(row => row.job.id), ['urgent', 'walk', 'future'])
+  assert.deepEqual(rankWaitingJobs(jobs, settings, now).map(row => row.job.id), ['walk', 'urgent', 'future'])
 })
-test('waiting limit protects large orders from starvation', () => {
-  const aged = job('large', -61, { serviceMinutes: 100 }), urgent = job('urgent', 0, { dueAt: new Date(now).toISOString() })
-  const ranked = rankWaitingJobs([urgent, aged], settings, now); assert.equal(ranked[0].job.id, 'large'); assert.match(ranked[0].reason, /Waiting limit/)
+test('walk-in FIFO uses submission time even after out-of-order approvals', () => {
+  const older = job('older', 9, { submittedAt: new Date(now - 30 * 60_000).toISOString(), serviceMinutes: 30 })
+  const newer = job('newer', 1, { submittedAt: new Date(now - 20 * 60_000).toISOString() })
+  assert.deepEqual(rankWaitingJobs([newer, older], { ...settings, laneAlgorithms: { 'walk-in': 'spt', schedule: 'dispatch' } }, now).map(row=>row.job.id), ['older','newer'])
 })
 test('ATC uses separate setup and print duration with a normalized duration penalty', () => {
-  const due = job('scheduled', 0, { dueAt: new Date(now).toISOString(), pageCount: 100 })
-  close(atcPriority(due, now, 5, 50, settings), .2)
-  close(atcPriority(due, now, 5, 50, { ...settings, pagePenalty: .5 }), .2 / 1.5)
+  const due = job('scheduled', 0, { dueAt: new Date(now + 15 * 60_000).toISOString(), setupMinutes: 2, weight: 2 })
+  close(atcPriority(due, now, 3, settings), 2 / 5 * Math.exp(-10 / 6))
+  close(atcPriority(due, now, 3, { ...settings, pagePenalty: 2 }), 2 / 5 * Math.exp(-10 / 6) / 4)
+})
+test('CPM gives preference to the least deadline slack without requiring workflow tasks', () => {
+  const rows = [{id:'short', duration:2, due:10}, {id:'long', duration:10, due:15}].map(({id,duration,due})=>({
+    id, order_number:id, created_at:new Date(now).toISOString(), estimated_duration_minutes:duration, pickupAt:new Date(now+due*60000).toISOString(), service_options:{},
+  }))
+  assert.deepEqual(sortOrders(rows,'cpm',now).map(row=>row.id),['long','short'])
+})
+test('tandem phases feed departure SCV into the printer and sum waiting, Little’s Law and turnaround', () => {
+  const fixture = {arrivalIntervals:[5,15], timings:[{totalMinutes:5,printedPages:20},{totalMinutes:9,printedPages:40}], activeAdmins:1, activePrinters:1, pagesPerMinute:10}
+  const metrics = computeTandemMetrics(fixture)
+  const departure = (1 - .4 ** 2) * .5 + .4 ** 2 * .125
+  const w1 = (.5 + .125) / 2 * .4 / (.25 * .6)
+  const w2 = (departure + 2 / 9) / 2 * .3 / (1 / 3 * .7)
+  close(metrics.arrivalRatePerMinute,.1)
+  close(metrics.adminRate,.25); close(metrics.printerRate,1/3)
+  close(metrics.departureScv,departure)
+  close(metrics.adminWaitMinutes,w1); close(metrics.printWaitMinutes,w2)
+  close(metrics.averageQueueLength,.1*(w1+w2)); close(metrics.averageSystemLength,.1*(w1+w2+7))
+  close(metrics.waitingBurdenRatio,(w1+w2)/(w1+w2+7)); close(metrics.serviceTimeProportion,1-metrics.waitingBurdenRatio)
+  assert.equal(walkInPickupEstimate(0,metrics),new Date((w1+w2+7+2)*60000).toISOString())
+  for (const change of [{activeAdmins:0},{activePrinters:0},{pagesPerMinute:null},{arrivalIntervals:[1,1]},{arrivalIntervals:[]}]) {
+    assert.equal(computeTandemMetrics({...fixture,...change}).averageWaitQueueMinutes,null)
+  }
+})
+test('hourly traffic uses within-hour gaps and classifies against historical mean plus deviation',()=>{
+  const dates = ['2026-11-28T01:00Z','2026-11-28T01:10Z','2026-11-28T02:00Z','2026-11-28T02:05Z','2026-11-29T01:00Z','2026-11-29T01:02Z']
+  const traffic = hourlyTraffic(dates, Date.parse('2026-11-29T01:05Z'))
+  close(traffic.value,1); close(traffic.threshold,.4); assert.equal(traffic.classification,'peak')
+  assert.equal(hourlyTraffic(dates,Date.parse('2026-11-29T01:01Z')).classification,'unknown')
+  assert.equal(hourlyTraffic(dates,Date.parse('2026-11-29T00:59Z')).classification,'non-peak')
 })
 test('parallel backlog projections exclude target service from its wait', () => {
   const jobs = [job('a'), job('b', 1), job('c', 2)]

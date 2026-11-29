@@ -35,7 +35,7 @@ async function moduleUrl(file){
 }
 async function load(file){return import(await moduleUrl(file))}
 const {quotePages,SOP_PRICING}=await load('src/lib/sop/pricing.ts')
-const {intakeAvailability,DEFAULT_SHOP_POLICY,canExpireUnpaid,shopHoursLabel,policyClock}=await load('src/lib/sop/policy.ts')
+const {intakeAvailability,walkInHoursError,DEFAULT_SHOP_POLICY,canExpireUnpaid,shopHoursLabel,policyClock}=await load('src/lib/sop/policy.ts')
 const {ticketIsHeld}=await load('src/lib/sop/workflow.ts')
 const {remainingSpoolPages}=await load('src/lib/printing/reroute-plan.ts')
 const {prepareFilePdf}=await load('src/lib/printing/file-pdf.ts')
@@ -65,7 +65,11 @@ test('standard paper rates, copies and finishing are preserved and student reque
 test('quote fingerprints reject changed bytes, options or student eligibility',()=>{const files=[{name:'a.pdf',hash:'one'}],a=filesFingerprint(files,options,false);assert.equal(a,filesFingerprint(files,Object.fromEntries(Object.entries(options).reverse()),false));assert.notEqual(a,filesFingerprint([{name:'a.pdf',hash:'two'}],options,false));assert.notEqual(a,filesFingerprint(files,{...options,Copies:3},false));assert.notEqual(a,filesFingerprint(files,options,true))})
 test('intake observes Manila hours, working days and independent closed/offline flags',()=>{
   assert.equal(intakeAvailability(DEFAULT_SHOP_POLICY,new Date('2026-10-26T00:00:00Z')).accepting,true)
-  assert.equal(intakeAvailability(DEFAULT_SHOP_POLICY,new Date('2026-10-26T10:00:00Z')).accepting,false)
+  assert.equal(intakeAvailability(DEFAULT_SHOP_POLICY,new Date('2026-10-26T10:00:00Z')).accepting,true)
+  assert.equal(intakeAvailability(DEFAULT_SHOP_POLICY,new Date('2026-10-26T11:00:00Z')).accepting,false)
+  assert.equal(walkInHoursError(DEFAULT_SHOP_POLICY,new Date('2026-10-26T09:59:00Z')),null)
+  assert.match(walkInHoursError(DEFAULT_SHOP_POLICY,new Date('2026-10-26T10:00:00Z')),/reserved for scheduled orders/)
+  assert.equal(walkInHoursError({...DEFAULT_SHOP_POLICY,closingMinute:1200},new Date('2026-10-26T10:30:00Z')),null)
   assert.equal(intakeAvailability(DEFAULT_SHOP_POLICY,new Date('2026-10-25T01:00:00Z')).accepting,false)
   assert.equal(intakeAvailability({...DEFAULT_SHOP_POLICY,intakeState:'closed',enforceHours:false}).accepting,false)
 })
@@ -171,12 +175,13 @@ test('the server quote ignores a forged student request and keeps the stored sta
   assert.equal(result.quote.total,9);assert.ok(result.quote.pages.every(page=>page.rate===3&&page.discount===0))
 })
 
-test('the retired policy/pricing action cannot overwrite stored rates',async()=>{
+test('the shop-hours action cannot overwrite stored rates',async()=>{
   const source=await fs.readFile('src/lib/actions/sop-operations.ts','utf8')
   const fake=url(`export const requireAdmin=async()=>({ok:true,userId:'fixture-admin'})`)
   const actionCode=ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}}).outputText
   const action=actionCode.match(/export async function saveSopSettingsAction\([^]*?\n}/)[0]
-  const settingsModule=await import(url(`import {requireAdmin} from ${JSON.stringify(fake)};${action}`))
+  const schema=actionCode.slice(actionCode.indexOf('const shopHoursSchema'),actionCode.indexOf('export async function getShopAvailabilityAction'))
+  const settingsModule=await import(url(`import {z} from ${JSON.stringify(pathToFileURL(req.resolve('zod')).href)};import {requireAdmin} from ${JSON.stringify(fake)};${schema}\n${action}`))
   const result=await settingsModule.saveSopSettingsAction({pricing:{rates:{A4:{bw:1}}}})
-  assert.equal(result.ok,false);assert.match(result.error,/prices are fixed/)
+  assert.equal(result.ok,false)
 })

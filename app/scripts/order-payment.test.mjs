@@ -6,7 +6,6 @@ import {filesFingerprint} from '../src/lib/sop/quote-fingerprint.ts'
 import {DEFAULT_SHOP_POLICY} from '../src/lib/sop/policy.ts'
 import ts from 'typescript'
 import {paymentAccounts,validatePayment,paymentReceiptMatches,encodePaymentNotes,readPaymentNotes} from '../src/lib/kiosk/payment.ts'
-import {validatePickupAt} from '../src/lib/kiosk/pickup.ts'
 
 const url = code=>'data:text/javascript;base64,'+Buffer.from(code).toString('base64')
 const compile = file=>ts.transpileModule(fs.readFileSync(file,'utf8'),{compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}}).outputText
@@ -45,6 +44,7 @@ const modules={
   '@/lib/kiosk/contact':url(compile('src/lib/kiosk/contact.ts')),
   '@/lib/sop/quote-fingerprint':url(compile('src/lib/sop/quote-fingerprint.ts')),
   '@/lib/sop/policy':url(compile('src/lib/sop/policy.ts')),
+  '@/lib/sop/pricing':url(compile('src/lib/sop/pricing.ts')),
   '@/lib/sop/settings-server':url('export const loadSopSettings=async()=>({configured:true,offline:false,policy:globalThis.__orderPaymentPolicy});'),
   '@/lib/sop/local-store':url('export const localDatabase=()=>({prepare(){return {get(){return globalThis.__orderPaymentQuote}}}});'),
   '@/lib/sop/pickup-token':url('export const pickupToken=id=>id+".signed-test";export const ticketSigningKey=()=>"synthetic-shared-key";'),
@@ -54,10 +54,12 @@ const modules={
   '@/lib/queue/queue-service':url('export const loadQueueSnapshot=async()=>null;'),
   '@/lib/supabase/server':url('export const createClient=async()=>({auth:{getUser:async()=>({data:{user:globalThis.__orderPaymentUser()}})},from:table=>globalThis.__orderPaymentDb.from(table)});'),
   '@/lib/admin/require-admin':url('export const requireAdmin=async()=>globalThis.__orderPaymentAdmin();'),
-  '@/lib/kiosk/pickup':url(compile('src/lib/kiosk/pickup.ts')),
+  '@/lib/kiosk/pickup':url(compile('src/lib/kiosk/pickup.ts').replace("'../sop/policy'", JSON.stringify(url(compile('src/lib/sop/policy.ts'))))),
+  '@/lib/queue/tandem-model':url('export const walkInPickupEstimate=()=>null'),
   ...Object.fromEntries([['@/lib/queue/scheduling','src/lib/queue/scheduling.ts'],['@/lib/utils/uuid','src/lib/utils/uuid.ts'],['@/lib/editor/file-types','src/lib/editor/file-types.ts'],['@/lib/supabase/relations','src/lib/supabase/relations.ts'],['@/lib/kiosk/print-options','src/lib/kiosk/print-options.ts'],['@/lib/kiosk/payment','src/lib/kiosk/payment.ts']].map(([alias,file])=>[alias,url(compile(file).replace("'@/lib/printing/page-layout'",JSON.stringify(url(compile('src/lib/printing/page-layout.ts')))).replace("'./order-sort'",JSON.stringify(url(compile('src/lib/queue/order-sort.ts')))))]))
 }
 const load = async file=>{let code=compile(file);for(const [alias,value]of Object.entries(modules))code=code.replaceAll("'"+alias+"'",JSON.stringify(value));return import(url(code))}
+const {validatePickupAt}=await import(modules['@/lib/kiosk/pickup'])
 globalThis.__orderPaymentMail=(kind,id)=>state[kind==='approval'?'emailApprovals':'emailReleases'].push(id)
 const {submitOrderFormAction,getOrderReleaseAction,getOrderTrackingByNumberAction,updateOrderStatusAction}=await load('src/lib/actions/submit-order.ts')
 const {verifyOrderPaymentAction}=await load('src/lib/actions/order-payment.ts')
@@ -68,10 +70,41 @@ process.env.PAYMENT_GCASH_NUMBER='09123456789'
 test.after(()=>{for(const [key,value]of [['PAYMENT_GCASH_NAME',originalEnv.name],['PAYMENT_GCASH_NUMBER',originalEnv.number]]){if(value===undefined)delete process.env[key];else process.env[key]=value}})
 const form=(payment={method:'cash'},receipt=null,key=randomUUID())=>{
   const data=new FormData(),body='%PDF-1.7\nprint document',quoteId=randomUUID(),pricingOptions={Copies:1,'Paper Size':'A4'},hash=createHash('sha256').update(body).digest('hex')
-  globalThis.__orderPaymentQuote={expires_at:new Date(Date.now()+1800000).toISOString(),payload:JSON.stringify({quote:{version:1,id:quoteId,total:3,student:false,fingerprint:filesFingerprint([{name:'print.pdf',hash}],pricingOptions,false)},hashes:[{name:'print.pdf',hash,pageCount:1}]})}
+  globalThis.__orderPaymentQuote={expires_at:new Date(Date.now()+1800000).toISOString(),payload:JSON.stringify({quote:{version:1,id:quoteId,total:3,student:false,copies:1,pages:[{fileIndex:0,page:1,discount:0}],fingerprint:filesFingerprint([{name:'print.pdf',hash}],pricingOptions,false)},hashes:[{name:'print.pdf',hash,pageCount:1}]})}
   data.append('meta',JSON.stringify({submissionKey:key,quoteId,serviceId,source:'online',customerName:'Test customer',customerEmail:'customer@example.test',customerPhone:'09123456789',serviceSlug:'printing',serviceOptions:{...pricingOptions,'Transaction Type':'walk-in'},totalPrice:3,estimatedDurationMinutes:5,payment}));data.append('files',new File([body],'print.pdf',{type:'application/pdf'}));if(receipt)data.append('paymentReceipt',receipt);return data
 }
 const png=()=>new File([new Uint8Array([137,80,78,71,13,10,26,10])],'receipt.png',{type:'image/png'})
+
+test('checkout allows 30 selected pages with multiple copies and requires scheduling above 30',async()=>{
+  for (const [selectedPages, copies, accepted] of [[15,2,true], [30,2,true], [31,1,false]]) {
+    reset()
+    const data = form()
+    const meta = JSON.parse(data.get('meta'))
+    meta.serviceOptions.Copies = copies
+    const payload = JSON.parse(globalThis.__orderPaymentQuote.payload)
+    payload.quote.pages = Array.from({length:selectedPages},(_,i)=>({fileIndex:0,page:i+1,discount:0}))
+    payload.quote.copies = copies
+    const [{name,hash}] = payload.hashes
+    payload.quote.fingerprint = filesFingerprint([{name,hash}],{Copies:copies,'Paper Size':'A4'},false)
+    globalThis.__orderPaymentQuote.payload = JSON.stringify(payload)
+    data.set('meta',JSON.stringify(meta))
+    const result = await submitOrderFormAction(data)
+    assert.equal(result.ok,accepted,result.error)
+    if (!accepted) {
+      assert.match(result.error,/limited to 30 selected pages/)
+      assert.equal(state.uploads.length,0)
+      assert.equal(state.commits.length,0)
+      const pickup = new Date(Date.now()+86400000)
+      pickup.setUTCHours(2,0,0,0)
+      if (pickup.getUTCDay() === 0) pickup.setUTCDate(pickup.getUTCDate()+1)
+      meta.serviceOptions['Transaction Type'] = 'schedule'
+      meta.serviceOptions['Pickup At'] = pickup.toISOString()
+      data.set('meta',JSON.stringify(meta))
+      const scheduled = await submitOrderFormAction(data)
+      assert.equal(scheduled.ok,true,scheduled.error)
+    }
+  }
+})
 
 test('unconfigured wallets are unavailable and payment at pickup stays valid',()=>{
   assert.deepEqual(paymentAccounts({}),[])
@@ -93,12 +126,15 @@ test('old discounted quotes cannot submit or upload files after standard pricing
 })
 test('pickup validation uses Manila hours and rejects Sunday, past times and out-of-hours requests',()=>{
   const now=Date.parse('2026-10-24T00:00:00Z')
-  assert.equal(validatePickupAt('2026-10-26T08:00:00+08:00',now),null)
-  assert.equal(validatePickupAt('2026-10-26T10:00:00Z',now),null)
-  assert.match(validatePickupAt('2026-10-26T10:01:00Z',now),/between/)
+  assert.match(validatePickupAt('2026-10-26T06:59:00+08:00',now),/between/)
+  assert.equal(validatePickupAt('2026-10-26T07:00:00+08:00',now),null)
+  assert.equal(validatePickupAt('2026-10-26T11:00:00Z',now),null)
+  assert.match(validatePickupAt('2026-10-26T11:01:00Z',now),/between/)
   assert.match(validatePickupAt('2026-10-25T12:00:00+08:00',now),/Monday/)
   assert.match(validatePickupAt('2026-10-23T12:00:00+08:00',now),/future/)
   assert.match(validatePickupAt('bad',now),/Choose/)
+  assert.match(validatePickupAt('2026-10-24T18:00:00+08:00',now),/starting tomorrow/)
+  assert.match(validatePickupAt('2026-10-26T19:00:00+08:00',Date.parse('2026-10-25T16:01:00Z')),/starting tomorrow/)
 })
 test('receipt validation rejects empty, oversized and invalid data; notes cannot supply arbitrary paths',()=>{
   const accounts=paymentAccounts(process.env)

@@ -6,24 +6,31 @@ import { supabaseAdmin } from '@/lib/supabase/admin'
 import { scanWindowsPrinters } from '@/lib/hardware/windows-printers'
 import { ticketIsHeld } from '@/lib/sop/workflow'
 import { chooseAutomaticPrinter, isAutomaticPrinterReady } from './automatic-printer'
+import { scheduledProductionGate, walkInProductionReservedHour } from '@/lib/queue/scheduled-production'
+import { loadQueueSettings, schedulingJob } from '@/lib/queue/queue-service'
+import { rankWaitingJobs } from '@/lib/queue/scheduling'
 
 interface Configuration { enabled: boolean; actorId: string; computerName: string; revision: string; updatedAt: string }
 interface Activity { checkedAt: string; message: string; items: { orderNumber: string; message: string }[] }
 const CONFIG = 'automatic-print:configuration', STATUS = 'automatic-print:activity'
-const worker = globalThis as typeof globalThis & { automaticPrintStarted?: boolean; automaticPrintBusy?: boolean; automaticPrintCursor?: number }
+const worker = globalThis as typeof globalThis & { automaticPrintStarted?: boolean; automaticPrintBusy?: boolean }
 const configuration = () => {
   const saved=cachedValue<Configuration>(CONFIG)?.value
-  // Automation is always on. Retain the verified actor on this server, even
-  // when an older installation saved its former pause switch as false.
-  return saved?.actorId && saved.computerName===hostname() ? {...saved,enabled:true} : undefined
+  return saved?.actorId && saved.computerName===hostname() ? saved : undefined
 }
 export function automaticPrintingState() {
   const config = configuration()
-  return { enabled: config?.enabled === true && config.computerName === hostname(), computerName: hostname(),
+  return { mode: config?.enabled === false ? 'manual' as const : 'automatic' as const,
+    enabled: config?.enabled === true && config.computerName === hostname(), computerName: hostname(),
     configuredOn: config?.computerName ?? null, activity: cachedValue<Activity>(STATUS)?.value ?? null }
 }
 export function ensureAutomaticPrinting(actorId: string) {
   if (!configuration()) cacheValue(CONFIG, { enabled:true, actorId, computerName:hostname(), revision:randomUUID(), updatedAt:new Date().toISOString() } satisfies Configuration)
+  startAutomaticPrintWorker()
+  return automaticPrintingState()
+}
+export function setAutomaticPrinting(actorId: string, enabled: boolean) {
+  cacheValue(CONFIG, { enabled, actorId, computerName:hostname(), revision:randomUUID(), updatedAt:new Date().toISOString() } satisfies Configuration)
   startAutomaticPrintWorker()
   return automaticPrintingState()
 }
@@ -53,25 +60,49 @@ export async function runAutomaticPrintWorker() {
     const queue = await supabaseAdmin.from('queue_settings').select('active_servers').eq('id', 1).single()
     if (queue.error) throw Error('Queue settings could not be verified. Automatic printing is waiting.')
     if (!(queue.data?.active_servers > 0)) { report('Queue processing is paused. Enable processing staff in Settings to resume automatic printing.'); return }
-    const cursor = worker.automaticPrintCursor ?? 0
-    const orders = await supabaseAdmin.from('orders').select('*,services!inner(slug),order_files(id)')
-      .eq('services.slug', 'printing').in('status', ['pending','queued','processing']).order('created_at').order('id').range(cursor,cursor+99).abortSignal(AbortSignal.timeout(7000))
-    if (orders.error) throw Error('Released orders could not be loaded. Automatic printing will retry.')
-    worker.automaticPrintCursor = orders.data?.length === 100 ? cursor + 100 : 0
-    const candidates = (orders.data ?? []).filter(order => !ticketIsHeld(order))
+    const readOrders = (offset: number) => supabaseAdmin.from('orders').select('*,services!inner(slug),order_files(id)')
+      .eq('services.slug', 'printing').in('status', ['pending','queued','processing']).order('created_at').order('id')
+      .range(offset, offset + 99).abortSignal(AbortSignal.timeout(7000))
+    const page = await readOrders(0)
+    if (page.error) throw Error('Released orders could not be loaded. Automatic printing will retry.')
+    const rows = page.data ?? []
+    for (let offset = 100; rows.length === offset; offset += 100) {
+      if (offset >= 2000) throw Error('The automatic dispatch queue exceeds the planning limit.')
+      const next = await readOrders(offset)
+      if (next.error) throw Error('Released orders could not be loaded. Automatic printing will retry.')
+      rows.push(...(next.data ?? []))
+    }
+    const released = rows.filter(order => !ticketIsHeld(order))
+    const isScheduled = (order: typeof released[number]) => order.service_options['Transaction Type'] === 'schedule'
+    const inProgress = released.filter(order => order.status === 'processing')
+    let walkIns = released.filter(order => order.status !== 'processing' && !isScheduled(order))
+    let scheduled = released.filter(order => order.status !== 'processing' && isScheduled(order))
+    if (walkIns.length && await walkInProductionReservedHour()) walkIns = []
+    if (scheduled.length) {
+      if (await scheduledProductionGate()) scheduled = []
+      else {
+        const settings = await loadQueueSettings()
+        const candidatesById = new Map(scheduled.map(order => [order.id, order]))
+        scheduled = rankWaitingJobs(scheduled.map(schedulingJob), settings, Date.now()).map(row => candidatesById.get(row.job.id)!)
+      }
+    }
+    const candidates = [...inProgress, ...walkIns, ...scheduled]
     const fileIds = candidates.flatMap(order => order.order_files.map((file: {id: string}) => file.id))
     if (!fileIds.length) { report('Waiting for a released printing order.'); return }
     // Any prior attempt, including failed/unknown, requires staff review. Never
     // turn an uncertain or historical submission into an automatic reprint.
-    const historyIds = [...fileIds,...candidates.map(order=>order.id)], historyBatches: string[][] = []
-    for (let i=0;i<historyIds.length;i+=100) historyBatches.push(historyIds.slice(i,i+100))
-    const [runs, history] = await Promise.all([
-      supabaseAdmin.from('order_print_runs').select('file_id').in('order_id', candidates.map(order=>order.id)).limit(2000).abortSignal(AbortSignal.timeout(7000)),
-      Promise.all(historyBatches.map(ids=>supabaseAdmin.from('audit_log').select('entity_id,metadata').eq('event_type','print_submitted').in('entity_id',ids).limit(2000).abortSignal(AbortSignal.timeout(7000)))),
-    ])
-    if (runs.error || runs.data?.length === 2000 || history.some(result=>result.error || result.data?.length===2000)) throw Error('Previous print attempts could not be verified. Automatic printing is waiting for staff review.')
-    const attempted = new Set<string>((runs.data ?? []).map(run => run.file_id))
-    for (const entry of history.flatMap(result=>result.data ?? [])) attempted.add(String(entry.metadata?.fileId ?? entry.entity_id))
+    const attempted = new Set<string>()
+    const historyIds = [...fileIds,...candidates.map(order=>order.id)]
+    for (let offset = 0; offset < historyIds.length; offset += 100) {
+      const ids = historyIds.slice(offset, offset + 100)
+      const [runs, history] = await Promise.all([
+        supabaseAdmin.from('order_print_runs').select('file_id').in('file_id', ids).limit(1000).abortSignal(AbortSignal.timeout(7000)),
+        supabaseAdmin.from('audit_log').select('entity_id,metadata').eq('event_type','print_submitted').in('entity_id',ids).limit(1000).abortSignal(AbortSignal.timeout(7000)),
+      ])
+      if (runs.error || history.error || runs.data?.length === 1000 || history.data?.length === 1000) throw Error('Previous print attempts could not be verified. Automatic printing is waiting for staff review.')
+      for (const run of runs.data ?? []) attempted.add(run.file_id)
+      for (const entry of history.data ?? []) attempted.add(String(entry.metadata?.fileId ?? entry.entity_id))
+    }
     const reserved = new Set<string>(), jobs: Promise<void>[] = []
     for (const order of candidates) {
       const current = configuration()
@@ -79,17 +110,19 @@ export async function runAutomaticPrintWorker() {
       const file = order.order_files.find((file: {id:string}) => !attempted.has(file.id)
         && (cachedValue<{retryAt:number}>('automatic-print:retry:' + file.id)?.value.retryAt ?? 0) <= Date.now())
       if (!file) continue
-      const printer = chooseAutomaticPrinter(available.filter(printer=>!reserved.has(printer.name)), order.service_options)
+      const needsIdle = order.status !== 'processing' && isScheduled(order)
+      const printer = chooseAutomaticPrinter(available.filter(printer=>!reserved.has(printer.name) && (!needsIdle || printer.status === 'idle')), order.service_options)
       if (!printer) { items.push({ orderNumber: order.order_number, message: 'Waiting for a compatible idle printer. Manual two-sided jobs require staff handling.' }); continue }
       reserved.add(printer.name)
       jobs.push((async () => {
         try {
           const { sendAutomaticOrderToPrinter } = await import('./send-to-printer')
-          await sendAutomaticOrderToPrinter({ requestId: requestId(order.id, file.id), orderId: order.id, fileId: file.id, printerName: printer.name, side: 'all', manualCopy: 1 }, config.actorId)
+          await sendAutomaticOrderToPrinter({ requestId: requestId(order.id, file.id), orderId: order.id, fileId: file.id, printerName: printer.name, side: 'all', manualCopy: 1 }, config.actorId,
+            () => { const latest = configuration(); return latest?.enabled === true && latest.revision === config.revision })
           items.push({ orderNumber: order.order_number, message: 'Sent to ' + printer.name + '. Inspect the output, then Mark as complete.' })
         } catch (error) {
           const message=error instanceof Error ? error.message : 'Automatic printing failed. Check printing setup.'
-          const waiting=message.startsWith('The printer is no longer idle.') || message.startsWith('Select an available installed printer.')
+          const waiting=message.startsWith('The printer is no longer idle.') || message.startsWith('Select an available installed printer.') || message.startsWith('Printing mode changed.')
           cacheValue('automatic-print:retry:' + file.id, {retryAt:Date.now()+(waiting?5000:60_000)})
           items.push({ orderNumber: order.order_number, message: message.slice(0,1500) })
         }

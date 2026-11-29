@@ -5,7 +5,7 @@ CREATE TABLE IF NOT EXISTS public.sop_settings (
   updated_at timestamptz NOT NULL DEFAULT now(), updated_by uuid REFERENCES public.profiles(id)
 );
 INSERT INTO public.sop_settings(id,policy,pricing) VALUES(1,
-  '{"intakeState":"online","enforceHours":true,"openingMinute":480,"closingMinute":1080,"workingDays":[1,2,3,4,5,6],"completionBufferMinutes":2,"dispatchMode":"walkins-first","unpaidTimeoutMinutes":15,"uncollectedHours":48}',
+  '{"intakeState":"online","enforceHours":true,"openingMinute":420,"closingMinute":1140,"workingDays":[1,2,3,4,5,6],"completionBufferMinutes":2,"dispatchMode":"walkins-first","unpaidTimeoutMinutes":15,"uncollectedHours":48}',
   '{"rates":{"Short":{"bw":3,"accents":4,"images":10},"A4":{"bw":3,"accents":4,"images":12},"Long":{"bw":4,"accents":5,"images":15},"Legal":{"bw":4,"accents":5,"images":15}},"finishing":{},"studentDiscounts":{"textLow":1,"textHigh":0.5,"imageLow":2,"imageHigh":1}}')
   ON CONFLICT(id) DO NOTHING;
 ALTER TABLE public.sop_settings ENABLE ROW LEVEL SECURITY;

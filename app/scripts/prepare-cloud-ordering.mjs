@@ -14,7 +14,7 @@ if (fs.existsSync(database)) {
   try {
     const read = key => { const row = db.prepare('SELECT value FROM kv WHERE key=?').get(key); return row ? JSON.parse(row.value) : null }
     originalKey = read('local-signing-key'); wallet = read('wallet-settings-v1')
-    legacyEmailJobs = db.prepare("SELECT value FROM kv WHERE key LIKE 'ticket-email:%' OR key LIKE 'ready-email:%'").all().map(row => JSON.parse(row.value))
+    legacyEmailJobs = db.prepare("SELECT value FROM kv WHERE key LIKE 'ticket-email:%' OR key LIKE 'ready-email:%' OR key LIKE 'received-email:%'").all().map(row => JSON.parse(row.value))
   } finally { db.close() }
 }
 const filename = '.env.cloud.local'

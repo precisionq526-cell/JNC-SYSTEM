@@ -2,6 +2,8 @@
 
 import Image from 'next/image'
 import {WalletSettingsPanel} from '@/components/admin/wallet-settings-panel'
+import { PrintingSettingsPanel } from '@/components/admin/printing-settings-panel'
+import { ShopHoursSettingsPanel } from '@/components/admin/shop-hours-settings-panel'
 import Link from 'next/link'
 import { useEffect, useRef, useState } from 'react'
 import QRCode from 'qrcode'
@@ -50,10 +52,12 @@ export default function SettingsPage() {
       <div className="ref-settings-stack">
         <section className="ref-settings-card"><h2>Queue management system state</h2>
           <div className="ref-setting-line"><span>{!state.data ? 'Loading queue status…' : !state.data.settings.isConfigured ? 'Queue setup pending' : active ? 'Online: processing enabled' : 'Paused: waiting for staff'}</span><button className="ref-toggle" role="switch" aria-label="Enable queue processing" aria-checked={active > 0} disabled={!state.data?.settings.isConfigured || !!state.error || busy} onClick={() => void capacity(active ? 0 : 1)}><span /></button></div>
-          <p className="ref-setting-help">Processing capacity controls the queue; pickup hours are 8 AM–6 PM, Monday–Saturday.</p>
+          <p className="ref-setting-help">Processing capacity controls queue estimates and can pause dispatch.</p>
           <label className="ref-setting-line"><span>Active processing staff</span><select aria-label="Active processing staff" value={state.data ? active : ''} disabled={!state.data?.settings.isConfigured || !!state.error || busy} onChange={e => void capacity(Number(e.target.value))}>{!state.data && <option value="">Loading…</option>}<option value="0">0 — paused</option><option value="1">1 staff slot</option><option value="2">2 staff slots</option></select></label>
           <label className="ref-setting-line"><span><Bell size={21} />Notifications</span><select aria-label="Notification preference" value={appearance.notifications} onChange={e => void notification(e.target.value as AdminAppearance['notifications'])}><option value="sound">Sound only</option><option value="browser">Browser & sound</option><option value="silent">Silent</option></select></label>
         </section>
+        <PrintingSettingsPanel/>
+        <ShopHoursSettingsPanel/>
         <section className="ref-settings-card ref-profile-card"><h2>Admin profile</h2><dl><div><dt>Name</dt><dd>{state.data?.profile?.full_name || (state.loading ? 'Loading…' : 'Name not recorded')}</dd></div><div><dt>Operational role</dt><dd className="ref-profile-role"><ShieldCheck size={18} />{state.data?.profile?.role || 'Unavailable'}</dd></div><div><dt>Email</dt><dd>{state.data?.profile?.email || 'Not recorded'}</dd></div></dl></section>
       </div>
       <div className="ref-settings-stack">

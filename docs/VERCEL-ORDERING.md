@@ -4,7 +4,7 @@ The public deployment runs the existing ordering pages and editors. The shop PC 
 
 ## Prepare the database and shop PC
 
-1. Back up the shop runtime folder and database. Apply the existing migrations, followed by **app/supabase/migrations/20261103090000_cloud_ordering.sql**. This adds private upload/derived buckets, shared quotes/settings and a durable email queue. It does not activate shared emails by itself.
+1. Back up the shop runtime folder and database. Apply the existing migrations, followed by **app/supabase/migrations/20261103090000_cloud_ordering.sql** and **20261108090000_order_lifecycle_alignment.sql**. These add private upload/derived buckets, shared quotes/settings, a durable email queue and immediate placement acknowledgements. They do not activate shared emails by themselves. Update both deployments together so each worker understands the received, ticket and ready email kinds.
 2. Save the payment accounts in Admin > Settings so they exist in the shop runtime database.
 3. Stop the shop server. From **app/**, run **node scripts/prepare-cloud-ordering.mjs**. It writes the ignored **.env.cloud.local** file and preserves the existing QR signing key. It does not print secrets or change remote settings.
 4. Copy the generated shared variables into the shop **.env.local**. Keep **KIOSK_DEPLOYMENT=local** on this PC. Do not set **VERCEL=1** locally.
@@ -57,7 +57,7 @@ Add the HTTPS site URL to the Supabase Auth URL/redirect configuration. Supabase
 - Editing invalidates the preview/quote through the current file fingerprint. Rates, copies, color analysis and finishing calculations are unchanged.
 - A quote created by the public cloud site stores a verified print-ready PDF. Its checksum, original-source hash and layout fingerprint travel with the order. The shop sync retains a verified local copy of that PDF and prints the same bytes that were priced. Failure to retrieve/verify a quoted PDF stops printing.
 - Cash pickup tickets and payment-held requests keep their existing release rules. A shared signing key makes online QR tickets valid at the counter.
-- A database trigger enqueues placement and ready emails. Both the cloud endpoint and shop worker claim jobs atomically. Ticket display wakes its delivery endpoint without waiting for SMTP. Sent jobs are not resent; interrupted/ambiguous sends require staff review.
+- A database trigger queues an Order received acknowledgement immediately after successful placement, including payment-held requests. It contains no pickup QR. Ticket emails retain their payment/student approval rules; the ready email follows staff output confirmation. Both the cloud endpoint and shop worker claim jobs atomically. Ticket display wakes its delivery endpoint without waiting for SMTP. Sent jobs are not resent; interrupted/ambiguous sends require staff review. The activation timestamp prevents acknowledgements being sent to historical customers.
 - Unpaid requests remain held while the shop is offline. Printing, finishing and approval resume when staff reconnect.
 
 Shared email delivery state is stored in **cloud_ticket_emails**. For a **review** job, check the sender's Sent folder before any manual retry. Legacy local email summaries describe the previous local outbox; the shared dashboard reads the cloud queue when shared mode is active.

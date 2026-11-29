@@ -15,6 +15,15 @@ export interface PrintQuote {
   paper: string; copies: number; pages: (AnalyzedPage & { rate: number; discount: number; amount: number })[]
   subtotal: number; discount: number; finishing: { name: string; amount: number }[]; total: number
 }
+
+const WALK_IN_PAGE_LIMIT = 30
+
+export function walkInPageLimitError(quote: Pick<PrintQuote, 'pages'>): string | null {
+  const selectedPages = quote.pages.length
+  if (selectedPages <= WALK_IN_PAGE_LIMIT) return null
+  return `Walk-in orders are limited to ${WALK_IN_PAGE_LIMIT} selected pages across all files. Your order has ${selectedPages}. Choose Scheduled order or reduce the page selection.`
+}
+
 export function quotePages(pages: AnalyzedPage[], options: Record<string, unknown>, _student: boolean, policy: PricingPolicy = SOP_PRICING) {
   const paper = options['Paper Size'] === 'Letter' ? 'Short' : String(options['Paper Size'] ?? 'A4')
   if (!(paper in policy.rates)) throw new Error('Choose a supported paper size.')

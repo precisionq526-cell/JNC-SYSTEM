@@ -6,6 +6,7 @@ import Image from 'next/image'
 import { ArrowRight, CheckCheck, CircleAlert, Clock3, FileSearch, LoaderCircle, Printer, RefreshCw, Search, Ticket } from 'lucide-react'
 import { getOrderTrackingByNumberAction } from '@/lib/actions/submit-order'
 import {ShopHours} from '@/components/shop/shop-hours'
+import { PickupCountdown } from '@/components/order-flow/pickup-countdown'
 
 type Tracking = Extract<Awaited<ReturnType<typeof getOrderTrackingByNumberAction>>, { ok: true }>['data']
 const statusDetails = {
@@ -73,8 +74,9 @@ export default function OnlineStatusPage() {
       <div className="tracking-grid">
         <div className="tracking-state" data-status={data.status}>
           <div className="tracking-state-title"><StatusIcon size={23} /><h3>{status.label}</h3></div><p>{status.text}</p>
-          {!finished && <dl className="tracking-metrics"><div><dt>Ticket in queue</dt><dd>{data.queueNumber == null ? '—' : `#${data.queueNumber}`}</dd></div><div><dt>Estimated wait</dt><dd>{data.estimatedWaitMinutes == null ? '—' : `~${data.estimatedWaitMinutes}m`}</dd></div></dl>}
-          {!finished && <p className="tracking-wait-note">{data.waitEstimateLabel ?? 'Wait times may change as orders are processed.'}</p>}
+          {!finished && !data.pickupAt && <dl className="tracking-metrics"><div><dt>Ticket in queue</dt><dd>{data.queueNumber == null ? '—' : `#${data.queueNumber}`}</dd></div><div><dt>Estimated queue wait</dt><dd>{data.estimatedWaitMinutes == null ? '—' : `~${data.estimatedWaitMinutes}m`}</dd></div></dl>}
+          {!finished && !data.pickupAt && !data.offline && !error && data.estimatedCompletionAt && <PickupCountdown pickupAt={data.estimatedCompletionAt} />}
+          {!finished && !data.pickupAt && !data.estimatedCompletionAt && <p className="tracking-wait-note">{data.waitEstimateLabel ?? 'Wait estimate unavailable.'}</p>}
         </div>
         <div className="tracking-details"><h3>Order details</h3><dl><div className="detail-row"><dt>Date ordered</dt><dd>{new Date(data.createdAt).toLocaleString('en-PH', { timeZone: 'Asia/Manila', month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' })}</dd></div><div className="detail-row"><dt>Queue number</dt><dd>{data.queueNumber == null ? 'Not assigned' : `#${data.queueNumber}`}</dd></div></dl>
           <div className="pickup-detail"><Clock3 size={20} /><div><strong>{data.pickupAt?'Scheduled pickup':'Pickup hours'}</strong><p>{data.pickupAt ? new Date(data.pickupAt).toLocaleString('en-PH',{timeZone:'Asia/Manila',weekday:'long',month:'short',day:'numeric',hour:'numeric',minute:'2-digit'}) : <ShopHours/>}</p></div></div>

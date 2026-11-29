@@ -1,6 +1,21 @@
 'use server'
 import {requireAdmin} from '@/lib/admin/require-admin'
 import {supabaseAdmin} from '@/lib/supabase/admin'
+import {businessDateBounds} from '@/lib/admin/business-totals'
+import {manualSalesKey} from '@/lib/admin/daily-sales'
+
+export async function saveOfflineCounterSalesAction(date: string, amount: number) {
+  const auth = await requireAdmin()
+  if (!auth.ok) return auth
+  if (!businessDateBounds(date) || !Number.isFinite(amount) || amount < 0 || amount > 9_999_999.99) {
+    return { ok: false as const, error: 'Enter a valid business date and counter sales total.' }
+  }
+  const result = await supabaseAdmin.from('cloud_order_settings').upsert({
+    key: manualSalesKey(date), value: { amount: Math.round(amount * 100) / 100, updatedBy: auth.userId }, updated_at: new Date().toISOString(),
+  })
+  return result.error ? { ok: false as const, error: 'The offline sales total could not be saved.' } : { ok: true as const }
+}
+
 export async function getDailyOperationsReportAction(date:string) {
   const auth=await requireAdmin();if(!auth.ok)return auth
   if(!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(Date.parse(date+'T00:00:00+08:00')))return {ok:false as const,error:'Choose a valid report date.'}

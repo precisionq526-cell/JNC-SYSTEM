@@ -223,9 +223,11 @@ export function parseWindowsPrinterOutput(output: string): ScannedPrinter[] {
       issues.unshift('Conflicting Windows driver readings; readiness is unverified')
     }
 
-    // Identify known software output drivers without guessing from a printer's user-defined name.
+    // Protected Windows queues can expose a generic driver and port, so also
+    // recognize the exact built-in software queue names and their protected variants.
+    const builtInSoftwareQueue = /^(?:OneNote(?: \(Desktop\))?|Send to OneNote(?: \d+)?|Microsoft Print to PDF|Microsoft XPS Document Writer|Adobe PDF|Fax)(?:\s+[-–—]\s+Protected)?$/i.test(name)
     const isVirtual = printer.VirtualQueue === true || /onenote|microsoft print to pdf|microsoft xps|fax|pdf|document writer/i.test(driverName)
-      || /^(nul:|portprompt:|file:|shrfax:|xpsport:)/i.test(portName)
+      || /^(nul:|portprompt:|file:|shrfax:|xpsport:)/i.test(portName) || builtInSoftwareQueue
 
     return {
       name, driverName, portName, status, issues,

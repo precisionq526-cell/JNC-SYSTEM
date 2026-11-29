@@ -7,6 +7,7 @@ export interface EmailOrder {
   order_number: string; offline_ticket_number?: string | null; ticket_released_at?: string | null
   status: string; is_paid: boolean; customer_notes?: string | null; payment_method?: string | null
   completed_at?: string | null
+  created_at?: string
   student_status?: 'none' | 'pending' | 'approved' | 'rejected'; service_options: Record<string, unknown>
 }
 export type TicketEmailStatus = 'queued' | 'sending' | 'sent' | 'failed' | 'review' | 'cancelled'
@@ -14,10 +15,15 @@ export interface TicketEmailJob {
   orderId: string; orderNumber: string; recipient: string; status: TicketEmailStatus
   attempts: number; createdAt: string; updatedAt: string; nextAttemptAt: string
   error?: string; sentAt?: string
-  kind?: 'ticket' | 'ready'; completedAt?: string
+  kind?: 'ticket' | 'ready' | 'received'; completedAt?: string; receivedAt?: string
+}
+export function canEmailReceived(order: EmailOrder, enabledAt: string): boolean {
+  return ['online','kiosk'].includes(order.source) && !['cancelled','failed','collected'].includes(order.status)
+    && !!order.created_at && Date.parse(order.created_at) >= Date.parse(enabledAt)
+    && validContactEmail(order.customer_email ?? '')
 }
 export function canEmailReady(order: EmailOrder, enabledAt: string): boolean {
-  return order.source === 'online' && order.status === 'completed' && !ticketIsHeld(order)
+  return ['online','kiosk'].includes(order.source) && order.status === 'completed' && !ticketIsHeld(order)
     && !!order.completed_at && Date.parse(order.completed_at) >= Date.parse(enabledAt)
     && validContactEmail(order.customer_email ?? '')
 }
@@ -28,6 +34,17 @@ export function canEmailTicket(order: EmailOrder, enabledAt: string): boolean {
     && validContactEmail(order.customer_email ?? '')
 }
 const escape = (value: string) => value.replace(/[&<>"']/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]!))
+export function receivedEmailContent(order: EmailOrder) {
+  const name=order.customer_name || 'Customer'
+  const payment=order.is_paid ? 'Your payment is confirmed.' : recordedPaymentMethod(order) === 'cash' && order.service_options['Transaction Type'] !== 'schedule'
+    ? 'Payment is due at pickup.' : 'Your payment is awaiting staff verification.'
+  const reference=!ticketIsHeld(order) && order.ticket_released_at ? order.offline_ticket_number || order.order_number : null
+  return {
+    subject:'JandC · Order received'+(reference?' · '+reference:''),
+    text:`Hello ${name},\n\nWe received your printing order.${reference?'\nOrder ID: '+reference:''}\n${payment}\n\nStaff will review and process your request. We will email you again when your prints are ready for pickup.\n\nJandC Internet Cafe and Services`,
+    html:`<div style="font-family:Arial,sans-serif;color:#15263f;max-width:560px;margin:auto;padding:24px"><h1>Order received</h1><p>Hello ${escape(name)}. We received your printing order.</p>${reference?'<p><strong>Order ID: '+escape(reference)+'</strong></p>':''}<p>${escape(payment)}</p><p>Staff will review and process your request. We will email you again when your prints are ready for pickup.</p><p>JandC Internet Cafe and Services</p></div>`,
+  }
+}
 export function ticketEmailContent(order: EmailOrder) {
   const number = order.offline_ticket_number ?? order.order_number
   const name = order.customer_name || 'Customer'

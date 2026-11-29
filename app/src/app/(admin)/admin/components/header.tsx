@@ -115,7 +115,7 @@ export default function AdminHeader() {
       <div className="header-group">
         <div className="header-stat"><span>Intake:</span><strong>{statusUnavailable ? 'Unavailable' : operationStatus?.intakeState ?? 'Checking…'}</strong>{operationStatus?.intakeState==='Online' && !statusUnavailable && <i className="header-status" aria-hidden="true" />}</div>
         <div className="header-stat"><span>Available printers</span><Printer size={15} /><strong>{statusUnavailable ? '—' : operationStatus?.availablePrinters ?? '—'}</strong></div>
-        <div className="header-stat"><span>Active servers</span><Users size={15} /><strong>{statusUnavailable ? '—' : operationStatus?.activeStaff ?? 'Not set'}</strong></div>
+        <div className="header-stat"><span>Active admins</span><Users size={15} /><strong>{statusUnavailable ? '—' : operationStatus?.activeStaff ?? 'Not set'}</strong></div>
       </div>
       <div className="header-group">
         <div className="header-notifications">

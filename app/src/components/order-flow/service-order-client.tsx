@@ -114,7 +114,7 @@ export function ServiceOrderClient({
     let ignore = false
     const loadTelemetry = async () => {
       if (!service) return
-      const telemetry = await getQueueTelemetryAction(service.estimatedDurationMinutes)
+      const telemetry = await getQueueTelemetryAction()
       if (!ignore) setQueueTelemetry(telemetry)
     }
     loadTelemetry()
@@ -351,20 +351,19 @@ export function ServiceOrderClient({
         </div>
 
         {queueTelemetry?.metrics && (
-          <div className={`service-telemetry rounded-2xl p-5 border ${queueTelemetry.metrics.systemStatus === 'overloaded' ? 'bg-[#fef2f2] border-[#fecaca]' : 'bg-white border-[#eee]'}`}>
+          <div className="service-telemetry rounded-2xl p-5 border bg-white border-[#eee]">
             <div className="flex items-center justify-between gap-3">
               <div>
                 <p className="text-xs font-bold text-[#888] uppercase tracking-wider mb-1">Queue estimate</p>
                 <p className="text-sm text-[#555] m-0">
-                  {!queueTelemetry.queueConfigured ? 'Queue setup unavailable' : queueTelemetry.metrics.isStable
-                    ? `Estimated average wait is ~${Math.ceil(queueTelemetry.metrics.averageWaitQueueMinutes ?? service.estimatedDurationMinutes)} min`
-                    : queueTelemetry.metrics.systemStatus === 'paused' ? 'Queue paused - waiting for staff' : 'High demand - wait time may increase'}
+                  {queueTelemetry.metrics.averageWaitQueueMinutes == null ? 'Walk-in estimate unavailable'
+                    : `Estimated walk-in queue wait is ~${Math.ceil(queueTelemetry.metrics.averageWaitQueueMinutes)} min`}
                 </p>
               </div>
               <div className="text-right flex items-center gap-2">
                 <Clock size={16} className="text-[#e85d04]" />
                 <p className="text-sm font-bold text-[#333] m-0">
-                  {queueTelemetry.metrics.utilization == null ? 'Capacity unavailable' : (queueTelemetry.metrics.utilization * 100).toFixed(0) + '% busy'}
+                  {queueTelemetry.metrics.printerUtilization == null ? 'Printer utilization unavailable' : (queueTelemetry.metrics.printerUtilization * 100).toFixed(0) + '% printer utilization'}
                 </p>
               </div>
             </div>

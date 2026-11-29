@@ -52,7 +52,10 @@ export async function checkAdminDataHealthAction() {
     localAvailable,cloudAvailable,missingEverywhere,storageErrors,queueConfigured:settings.isConfigured,
     atomicSubmissionAvailable:!contract.error&&contract.data===3,automaticSync,checkedAt:new Date().toISOString()}}
 }
-import type { GGCMetrics } from '@/lib/queue/ggc-model'
+import type { HourlyTraffic, TandemMetrics } from '@/lib/queue/tandem-model'
+import { publishQueueResources, recordActiveAdmin } from '@/lib/queue/queue-resources'
+import { businessDateBounds, emptyBusinessTotals, addBusinessOrder } from '@/lib/admin/business-totals'
+import { loadDailySales } from '@/lib/admin/daily-sales'
 import type { QueueSettings } from '@/lib/queue/queue-service'
 import fs from 'node:fs'
 
@@ -161,7 +164,7 @@ export async function scanAdminPrintersAction(force = false): Promise<ActionResu
 }
 
 export async function getAdminQueueAction(lane: 'all' | 'walk-in' | 'schedule' = 'all'): Promise<ActionResult<{
-  orders: AdminQueueRow[]; telemetry: GGCMetrics; settings: QueueSettings; updatedAt: string
+  orders: AdminQueueRow[]; telemetry: TandemMetrics; traffic: HourlyTraffic; settings: QueueSettings; updatedAt: string
   empiricalWaitingBurdenRatio: number | null
   observations: { orderNumber: string; source: string; arrivalAt: string; startedAt: string; completedAt: string; waitMinutes: number; serviceMinutes: number; totalMinutes: number }[]
 }>> {
@@ -170,11 +173,12 @@ export async function getAdminQueueAction(lane: 'all' | 'walk-in' | 'schedule' =
 
   try {
     if (!['all', 'walk-in', 'schedule'].includes(lane)) return { ok: false, error: 'Invalid queue.' }
-    const snapshot = await loadQueueSnapshot(undefined, lane)
+    recordActiveAdmin(auth.userId)
+    const snapshot = await loadQueueSnapshot(lane)
     const byId = new Map(snapshot.plan.map(item => [item.id, item]))
     const orders = snapshot.orders.map(order => ({ ...order, dispatch: byId.get(order.id)!, pickupAt: pickupDeadline(order.service_options) })) as AdminQueueRow[]
     orders.sort((a, b) => (a.dispatch.position ?? 0) - (b.dispatch.position ?? 0))
-    return { ok: true, data: { orders, telemetry: snapshot.metrics, settings: snapshot.settings, updatedAt: snapshot.updatedAt,
+    return { ok: true, data: { orders, telemetry: snapshot.metrics, traffic: snapshot.traffic, settings: snapshot.settings, updatedAt: snapshot.updatedAt,
       observations: snapshot.observations, empiricalWaitingBurdenRatio: snapshot.empiricalWaitingBurdenRatio } }
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : 'Could not refresh queue' }
@@ -194,11 +198,10 @@ export async function getAdminOperationalStatusAction(): Promise<ActionResult<{ 
   if (!auth.ok) return auth
   try {
     ensureAutomaticPrinting(auth.userId)
-    const [settings, devices,sop] = await Promise.all([
-      loadQueueSettings(),
-      scanWindowsPrinters(),loadSopSettings(),
-    ])
-    return { ok: true, data: { activeStaff: settings.isConfigured ? settings.activeServers : null, availablePrinters: devices.printers.filter(p=>p.status==='idle'||p.status==='warming_up').length,totalPrinters:devices.printers.length,intakeState:intakeAvailability(sop.policy).accepting?'Online':sop.policy.intakeState==='offline'?'Offline':'Closed' } }
+    recordActiveAdmin(auth.userId)
+    const [devices,sop] = await Promise.all([scanWindowsPrinters(),loadSopSettings()])
+    const resources = await publishQueueResources(devices)
+    return { ok: true, data: { activeStaff: resources.activeAdmins, availablePrinters: devices.printers.filter(p=>p.status==='idle'||p.status==='warming_up').length,totalPrinters:resources.activePrinters,intakeState:intakeAvailability(sop.policy).accepting?'Online':sop.policy.intakeState==='offline'?'Offline':'Closed' } }
   } catch { return { ok: false, error: 'Connection unavailable' } }
 }
 
@@ -310,26 +313,27 @@ export async function getAdminSettingsAction() {
   } catch { return { ok: false as const, error: 'Could not load system settings.' } }
 }
 
-export async function getAdminAnalyticsAction() {
-  const queue = await getAdminQueueAction()
+export async function getAdminAnalyticsAction(date: string) {
+  const bounds = businessDateBounds(date)
+  if (!bounds) return { ok: false as const, error: 'Choose a valid business date.' }
+  const queue = await getAdminQueueAction('walk-in')
   if (!queue.ok) return queue
-  let orders = 0, completed = 0, paidTotal = 0, unpaidTotal = 0
+  const totals = emptyBusinessTotals()
   for (let start = 0; start < 100_000; start += 500) {
-    const { data, error } = await supabaseAdmin.from('orders').select('status,is_paid,total_price').range(start, start + 499)
+    const { data, error } = await supabaseAdmin.from('orders')
+      .select('status,is_paid,total_price,payment_method,customer_notes,service_options,disposal_recorded_at')
+      .gte('created_at', bounds.start).lt('created_at', bounds.end).order('id').range(start, start + 499)
     if (error) return { ok: false as const, error: error.message }
-    for (const row of data ?? []) {
-      orders++
-      if (row.status === 'completed' || row.status === 'collected') completed++
-      if (!['cancelled', 'failed'].includes(row.status)) {
-        if (row.is_paid) paidTotal += Number(row.total_price)
-        else unpaidTotal += Number(row.total_price)
-      }
-    }
+    for (const row of data ?? []) addBusinessOrder(totals, row)
     if ((data?.length ?? 0) < 500) {
-      const observations = queue.data.observations
-      return { ok: true as const, data: { orders, completed, paidTotal, unpaidTotal, queue: queue.data,
-        meanServiceMinutes: observations.length ? observations.reduce((sum, row) => sum + row.serviceMinutes, 0) / observations.length : null,
-        meanWaitMinutes: observations.length ? observations.reduce((sum, row) => sum + row.waitMinutes, 0) / observations.length : null } }
+      const [dailySales, collected] = await Promise.all([
+        loadDailySales(date, bounds),
+        supabaseAdmin.from('orders').select('id', { count: 'exact', head: true }).eq('status','collected')
+          .gte('collected_at', bounds.start).lt('collected_at', bounds.end),
+      ])
+      return { ok: true as const, data: { walkIn: totals.walkIn, scheduled: totals.scheduled, orders: totals.walkIn + totals.scheduled,
+        completed: collected.error ? null : collected.count, paidTotal: dailySales?.qmsSales ?? null,
+        unpaidTotal: totals.unpaidCents / 100, queue: queue.data, dailySales } }
     }
   }
   return { ok: false as const, error: 'Analytics exceeds the report limit.' }

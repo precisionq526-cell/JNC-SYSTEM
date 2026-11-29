@@ -1,7 +1,7 @@
 'use client'
 
 import { useEffect, useRef, useState, type PointerEvent } from 'react'
-import { ArrowDownToLine, Bold, ChevronLeft, ChevronRight, Italic, Printer, Redo2, Save, Type, Underline, Undo2, X } from 'lucide-react'
+import { ArrowDownToLine, Bold, ChevronLeft, ChevronRight, Image as ImageIcon, Italic, Printer, Redo2, Save, Type, Underline, Undo2, X } from 'lucide-react'
 import { createEditedUpload } from '@/lib/editor/file-types'
 import { newTextStyle, openPresentation, type AddedTextBox, type EditableSlide, type ObjectEdits, type PresentationDocument, type PresentationEdits, type SlideBox, type SlideObject, type SlideTextStyle } from '@/lib/editor/presentation-document'
 import { DocumentPreview } from '@/components/preview/document-preview'
@@ -27,14 +27,43 @@ function slideObjects(slide: EditableSlide, edits: PresentationEdits) {
   const objects = slide.objects.map(object => {
     const edit = edits.objects[object.id]
     if (!edit) return object
-    return { ...object, box:edit.box ?? object.box,
-      paragraphs:object.paragraphs.map(paragraph => ({
-        ...paragraph, runs:paragraph.runs.map(run => ({ ...run, text:edit.runs?.[run.id] ?? run.text,
-          style:{ ...run.style, ...edit.styles?.[run.id] } })),
-      })),
+    const updateParagraphs = (paragraphs: SlideObject['paragraphs']) => paragraphs.map(paragraph => ({
+      ...paragraph, runs:paragraph.runs.map(run => ({ ...run, text:edit.runs?.[run.id] ?? run.text,
+        style:{ ...run.style, ...edit.styles?.[run.id] } })),
+    }))
+    return { ...object, box:edit.box ?? object.box, image:edit.picture?.url ?? object.image,
+      paragraphs:updateParagraphs(object.paragraphs),
+      table:object.table && {
+        ...object.table,
+        rows:object.table.rows.map(row => ({
+          ...row, cells:row.cells.map(cell => ({ ...cell, paragraphs:updateParagraphs(cell.paragraphs) })),
+        })),
+      },
     }
   })
   return [...objects, ...edits.added.filter(box => box.slide === slide.path).map(addedObject)]
+}
+
+function SlidePreviewFallback({ deck, edits, initialIndex, message, retry }: {
+  deck: PresentationDocument; edits: PresentationEdits; initialIndex: number; message: string; retry: () => void
+}) {
+  const [index, setIndex] = useState(initialIndex)
+  const result = useSlide(deck, index)
+  const slide = result?.slide
+  return <section className={styles.previewFallback} aria-label="Slide preview">
+    <div className={styles.previewNotice}>
+      <div role="status"><strong>Slide preview</strong><p>{message.replace(' Your original file is kept.', '')} This view approximates the printed layout.</p></div>
+      <button type="button" className={shell.button} onClick={retry}>Retry PDF preview</button>
+    </div>
+    {slide ? <SlideCanvas width={deck.width} height={deck.height} displayWidth="100%" background={slide.background}
+      backgroundImage={slide.backgroundImage} objects={slideObjects(slide, edits)} />
+      : <p role={result?.error ? 'alert' : 'status'}>{result?.error ?? 'Opening slide…'}</p>}
+    <div className={styles.paging}>
+      <button type="button" aria-label="Previous preview slide" disabled={index === 0} onClick={() => setIndex(index - 1)}><ChevronLeft size={17}/></button>
+      <span>Slide {index + 1} of {deck.count}</span>
+      <button type="button" aria-label="Next preview slide" disabled={index === deck.count - 1} onClick={() => setIndex(index + 1)}><ChevronRight size={17}/></button>
+    </div>
+  </section>
 }
 
 function useSlide(deck: PresentationDocument | null, index: number, visible = true) {
@@ -68,7 +97,7 @@ function Thumbnail({ deck, index, active, edits, onChoose }: {
   return <button ref={ref} type="button" className={styles.thumbnail} aria-current={active ? 'true' : undefined}
     aria-label={'Go to slide ' + (index + 1)} onClick={onChoose}>
     <span>{index + 1}</span>
-    {slide ? <SlideCanvas width={deck.width} height={deck.height} displayWidth={120} background={slide.background} backgroundImage={slide.backgroundImage} objects={slideObjects(slide, edits)} />
+    {slide ? <SlideCanvas thumbnail width={deck.width} height={deck.height} displayWidth={120} background={slide.background} backgroundImage={slide.backgroundImage} objects={slideObjects(slide, edits)} />
       : <div className={styles.thumbnailPlaceholder} style={{ aspectRatio: deck.width + ' / ' + deck.height }}>{result?.error ? 'Unavailable' : ''}</div>}
   </button>
 }
@@ -90,13 +119,20 @@ export default function PresentationEditor({ file, onSave, onCancel }: { file: F
   const [temporaryBox, setTemporaryBox] = useState<{ id: string; box: SlideBox } | null>(null)
   const drag = useRef<Drag | null>(null)
   const work = useRef<HTMLDivElement>(null)
+  const pictureInput = useRef<HTMLInputElement>(null)
+  const pictureUrls = useRef(new Set<string>())
+  const pictureTarget = useRef<string | null>(null)
   const result = useSlide(deck, index)
   const slide = result?.slide
   const edits = history.present
   const objects = slide ? slideObjects(slide, edits) : []
   const current = objects.find(object => object.id === selected)
-  const selectedRun = current?.paragraphs.flatMap(p => p.runs).find(run => run.editable && run.id === formatTarget?.run)
-    ?? current?.paragraphs.flatMap(p => p.runs).find(run => run.editable)
+  const selectedParagraphs = current?.table
+    ? current.table.rows.flatMap(row => row.cells.flatMap(cell => cell.paragraphs))
+    : current?.paragraphs ?? []
+  const runs = selectedParagraphs.flatMap(paragraph => paragraph.runs)
+  const selectedRun = runs.find(run => run.editable && run.id === formatTarget?.run)
+    ?? (current?.table ? undefined : runs.find(run => run.editable))
   const displayWidth = deck ? Math.max(200, Math.min(fit.width - 48, (fit.height - 68) * deck.width / deck.height)) * zoom : 0
 
   useEffect(() => {
@@ -116,6 +152,22 @@ export default function PresentationEditor({ file, onSave, onCancel }: { file: F
     observer.observe(work.current)
     return () => observer.disconnect()
   }, [])
+
+  useEffect(() => {
+    const urls = pictureUrls.current
+    return () => { urls.forEach(url => URL.revokeObjectURL(url)); urls.clear() }
+  }, [])
+
+  useEffect(() => {
+    if (!pictureUrls.current.size) return
+    const retained = new Set([history.present, ...history.past, ...history.future]
+      .flatMap(state => Object.values(state.objects).flatMap(edit => edit.picture ? [edit.picture.url] : [])))
+    for (const url of pictureUrls.current) {
+      if (retained.has(url)) continue
+      URL.revokeObjectURL(url)
+      pictureUrls.current.delete(url)
+    }
+  }, [history.present, history.past, history.future])
 
   function choose(next: number) {
     setIndex(next)
@@ -158,14 +210,36 @@ export default function PresentationEditor({ file, onSave, onCancel }: { file: F
     setFormatTarget(null)
   }
   function editRun(object: string, run: string) {
-    if (!run) {
-      setEditing(value => value?.object === object ? null : value)
-      setHistory(value => ({ ...value,group:undefined }))
-      return
-    }
     setSelected(object)
     setEditing({ object,run })
     setFormatTarget({ object,run })
+  }
+  function finishEdit(object: string, run: string) {
+    setEditing(value => value?.object === object && value.run === run ? null : value)
+    setHistory(value => ({ ...value,group:undefined }))
+  }
+  function choosePicture() {
+    if (!current?.replaceable || busy) return
+    pictureTarget.current = current.id
+    pictureInput.current?.click()
+  }
+  async function replacePicture(file: File, id: string) {
+    setBusy('picture')
+    setError(null)
+    try {
+      if (file.size < 1 || file.size > 24_000_000) throw new Error('Choose a PNG or JPEG picture under 24 MB.')
+      const bytes = new Uint8Array(await file.slice(0, 8).arrayBuffer())
+      const png = [137, 80, 78, 71, 13, 10, 26, 10].every((value, index) => bytes[index] === value)
+      const jpg = bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255
+      if (!png && !jpg) throw new Error('Choose a PNG or JPEG picture.')
+      const blob = file.slice(0, file.size, png ? 'image/png' : 'image/jpeg')
+      const image = await createImageBitmap(blob).catch(() => { throw new Error('This picture could not be opened. Choose another file.') })
+      image.close()
+      const url = URL.createObjectURL(blob)
+      pictureUrls.current.add(url)
+      updateObject(id, edit => ({ ...edit,picture:{ blob,url } }))
+    } catch (error) { setError(error instanceof Error ? error.message : 'The picture could not be replaced.') }
+    finally { setBusy('') }
   }
   function undo(redo = false) {
     setEditing(null)
@@ -235,7 +309,7 @@ export default function PresentationEditor({ file, onSave, onCancel }: { file: F
     onPointerMove={moveDrag} onPointerUp={() => finishDrag(true)} onPointerCancel={() => finishDrag(false)} onLostPointerCapture={() => finishDrag(false)}
     onKeyDown={event => {
       const target = event.target as HTMLElement
-      if (busy || target.isContentEditable || ['INPUT','SELECT','TEXTAREA'].includes(target.tagName)) return
+      if (busy || preview || target.isContentEditable || ['INPUT','SELECT','TEXTAREA'].includes(target.tagName)) return
       if ((event.ctrlKey || event.metaKey) && ['z','y'].includes(event.key.toLowerCase())) {
         event.preventDefault()
         undo(event.shiftKey || event.key.toLowerCase() === 'y')
@@ -260,6 +334,16 @@ export default function PresentationEditor({ file, onSave, onCancel }: { file: F
       <button type="button" title="Redo" aria-label="Redo" disabled={!history.future.length || !!busy} onClick={() => undo(true)}><Redo2 size={17}/></button>
       <span className={styles.separator} />
       <button type="button" disabled={!slide || !!busy} onClick={addText}><Type size={17}/> Add text</button>
+      {current?.replaceable && <button type="button" className={styles.replace} disabled={!!busy} onClick={choosePicture}>
+        <ImageIcon size={17}/> {busy === 'picture' ? 'Opening picture…' : 'Replace picture'}
+      </button>}
+      <input ref={pictureInput} type="file" hidden aria-label="Replacement picture" accept="image/png,image/jpeg,.png,.jpg,.jpeg"
+        onChange={event => {
+          const file = event.currentTarget.files?.[0], id = pictureTarget.current
+          event.currentTarget.value = ''
+          pictureTarget.current = null
+          if (file && id) void replacePicture(file, id)
+        }} />
       <span className={styles.separator} />
       <label>Font <select aria-label="Font family" value={selectedRun?.style.font ?? ''} disabled={!selectedRun || !!busy} onChange={event => changeStyle({font:event.target.value})}>
         {[...new Set([selectedRun?.style.font ?? '', 'Arial','Aptos','Calibri','Georgia','Times New Roman','Verdana'])].map(font => <option key={font} value={font}>{font || 'Font'}</option>)}
@@ -283,7 +367,7 @@ export default function PresentationEditor({ file, onSave, onCancel }: { file: F
         {slide && deck && <div className={styles.canvasWrap}>
           <SlideCanvas width={deck.width} height={deck.height} displayWidth={displayWidth} background={slide.background} backgroundImage={slide.backgroundImage}
             objects={objects.map(object => temporaryBox?.id === object.id ? { ...object,box:temporaryBox.box } : object)}
-            selected={selected} editing={editing} disabled={!!busy} onSelect={select} onEdit={editRun} onText={changeText} onDrag={startDrag} />
+            selected={selected} editing={editing} disabled={!!busy} onSelect={select} onEdit={editRun} onFinishEdit={finishEdit} onText={changeText} onDrag={startDrag} />
         </div>}
       </main>
     </div>
@@ -293,15 +377,18 @@ export default function PresentationEditor({ file, onSave, onCancel }: { file: F
         <span>{deck ? 'Slide ' + (index+1) + ' of ' + deck.count : 'Slides'}</span>
         <button type="button" aria-label="Next slide" disabled={!deck || index>=deck.count-1 || !!busy} onClick={() => choose(index+1)}><ChevronRight size={17}/></button>
       </div>
-      <p>{slide?.complex ? 'Some elements render differently here. Check the print preview before ordering.' : current ? current.label : 'Click text to edit. Select an object to move or resize it.'}</p>
+      <p>{current?.table ? 'Click a table cell to edit its text.' : current?.replaceable
+        ? current.movable ? 'Drag the picture to move it, or drag its corner to resize it.' : 'Use Replace picture to change the selected image.'
+        : 'Click text or a table cell to edit. Select a picture to replace it.'}</p>
       <label>Zoom <select aria-label="Zoom" value={zoom} onChange={event => setZoom(Number(event.target.value))}>
         <option value={.75}>75% of fit</option><option value={1}>Fit</option><option value={1.25}>125% of fit</option><option value={1.5}>150% of fit</option><option value={2}>200% of fit</option>
       </select></label>
     </footer>
-    {preview && <div className={styles.previewOverlay} role="dialog" aria-modal="true" aria-label="Print preview">
+    {preview && deck && <div className={styles.previewOverlay} role="dialog" aria-modal="true" aria-label="Print preview">
       <section className={styles.previewPanel}>
         <header><h2>Print preview</h2><button type="button" className={shell.button} onClick={() => setPreview(null)}><X size={16}/> Back to editor</button></header>
-        <DocumentPreview file={preview} width={960} height={650}/>
+        <DocumentPreview file={preview} width={960} height={650}
+          renderError={(message, retry) => <SlidePreviewFallback deck={deck} edits={edits} initialIndex={index} message={message} retry={retry} />} />
       </section>
     </div>}
   </div>

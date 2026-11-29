@@ -4,6 +4,8 @@ import { OFFICE_MIME } from './file-types'
 const P = 'http://schemas.openxmlformats.org/presentationml/2006/main'
 const A = 'http://schemas.openxmlformats.org/drawingml/2006/main'
 const R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
+const PACKAGE_RELS = 'http://schemas.openxmlformats.org/package/2006/relationships'
+const CONTENT_TYPES = 'http://schemas.openxmlformats.org/package/2006/content-types'
 const XML = 'http://www.w3.org/XML/1998/namespace'
 const EMU_PER_POINT = 12700
 
@@ -11,10 +13,21 @@ export type SlideBox = { x: number; y: number; width: number; height: number }
 export type SlideTextStyle = { size: number; font: string; color: string; bold: boolean; italic: boolean; underline: boolean }
 type TextRun = { id: string; text: string; style: SlideTextStyle; editable: boolean }
 type Paragraph = { runs: TextRun[]; align: 'left' | 'center' | 'right' | 'justify'; bullet?: string }
+export type SlideTableCell = {
+  column: number
+  columns: number
+  rows: number
+  paragraphs: Paragraph[]
+  fill?: string
+  inset: SlideObject['inset']
+  anchor: SlideObject['anchor']
+}
+type SlideTable = { columns: number[]; rows: { height: number; cells: SlideTableCell[] }[] }
+type RunSource = { run: Element; text: Element } | (() => { run: Element; text: Element })
 export type SlideObject = {
   id: string
   label: string
-  kind: 'shape' | 'picture' | 'unsupported'
+  kind: 'shape' | 'picture' | 'table' | 'unsupported'
   box: SlideBox
   rotation: number
   flipX: boolean
@@ -24,19 +37,21 @@ export type SlideObject = {
   stroke?: string
   strokeWidth: number
   image?: string
+  replaceable?: boolean
   crop?: [number, number, number, number]
   paragraphs: Paragraph[]
   inset: [number, number, number, number]
   anchor: 'start' | 'center' | 'end'
   editable: boolean
   movable: boolean
-  table?: string[][]
+  table?: SlideTable
 }
 export type EditableSlide = { path: string; objects: SlideObject[]; background: string; backgroundImage?: string; complex: boolean }
 export type ObjectEdits = {
   box?: SlideBox
   runs?: Record<string, string>
   styles?: Record<string, Partial<SlideTextStyle>>
+  picture?: { blob: Blob; url: string }
 }
 export type AddedTextBox = { id: string; slide: string; box: SlideBox; text: string; style: SlideTextStyle }
 export type PresentationEdits = { objects: Record<string, ObjectEdits>; added: AddedTextBox[] }
@@ -137,15 +152,39 @@ function make(parent: Element, ns: string, name: string, attributes: Record<stri
   parent.insertBefore(node, before ?? null)
   return node
 }
-function setBox(pp: Element, box: SlideBox) {
+function setBox(pp: Element, box: SlideBox, frameTransform?: Element) {
   if (![box.x, box.y, box.width, box.height].every(n => Number.isFinite(n) && Math.abs(n) <= 200_000_000)
     || box.width < 1 || box.height < 1) throw new Error('The object size or position is outside the supported range.')
-  const xfrm = child(pp, A, 'xfrm') ?? make(pp, A, 'xfrm', {}, pp.firstChild)
+  const xfrm = frameTransform ?? child(pp, A, 'xfrm') ?? make(pp, A, 'xfrm', {}, pp.firstChild)
   const off = child(xfrm, A, 'off') ?? make(xfrm, A, 'off', {}, xfrm.firstChild)
   const ext = child(xfrm, A, 'ext') ?? make(xfrm, A, 'ext', {}, off.nextSibling)
   for (const [node, name, value] of [[off, 'x', box.x], [off, 'y', box.y], [ext, 'cx', box.width], [ext, 'cy', box.height]] as const) {
     node.setAttribute(name, String(Math.round(value)))
   }
+}
+
+function scaleTableGrid(table: Element, box: SlideBox) {
+  const columns = elements(child(table, A, 'tblGrid')).filter(node => node.localName === 'gridCol')
+  const rows = elements(table).filter(node => node.localName === 'tr')
+  for (const [nodes, attr, size] of [[columns, 'w', box.width], [rows, 'h', box.height]] as const) {
+    const sizes = nodes.map(node => Math.max(1, num(node, attr, 1)))
+    const total = sizes.reduce((sum, width) => sum + width, 0)
+    let offset = 0
+    nodes.forEach((node, index) => {
+      const start = Math.round(offset * size / total)
+      offset += sizes[index]
+      node.setAttribute(attr, String(Math.max(1, Math.round(offset * size / total) - start)))
+    })
+  }
+}
+
+export function pictureExtension(type: string) {
+  return type === 'image/png' ? 'png' : type === 'image/jpeg' ? 'jpg' : undefined
+}
+
+const relationshipsPath = (path: string) => {
+  const index = path.lastIndexOf('/')
+  return path.slice(0, index + 1) + '_rels/' + path.slice(index + 1) + '.rels'
 }
 function replaceRunText(run: Element, textNode: Element, value: string) {
   if (value.length > 20000 || /[\x00-\x08\x0B\x0C\x0E-\x1F]/.test(value)) throw new Error('The slide text contains unsupported characters or is too long.')
@@ -197,8 +236,7 @@ export async function openPresentation(data: ArrayBuffer) {
     return parsed.get(path)!
   }
   const rels = async (path: string) => {
-    const index = path.lastIndexOf('/')
-    const doc = await xml(path.slice(0, index + 1) + '_rels/' + path.slice(index + 1) + '.rels')
+    const doc = await xml(relationshipsPath(path))
     return elements(doc?.documentElement).flatMap(item => {
       const part = item.getAttribute('TargetMode') !== 'External' && relatedPart(path, item.getAttribute('Target') ?? '')
       return part ? [{ id: item.getAttribute('Id'), type: item.getAttribute('Type'), part }] : []
@@ -264,28 +302,38 @@ export async function openPresentation(data: ArrayBuffer) {
       if (source.localName === 'solidFill') return color(elements(source)[0], theme, placeholderColor)
       return undefined
     }
-    const source = new Map<string, { properties: Element; runs: Map<string, { run: Element; text: Element }>; original: SlideObject }>()
+    const source = new Map<string, {
+      properties?: Element
+      frameTransform?: Element
+      table?: Element
+      blip?: Element
+      runs: Map<string, RunSource>
+      original: SlideObject
+      localBox: SlideBox
+    }>()
     let complex = false
     async function objectsAt(root: Element, links: typeof slideRels, key: string, isSlide: boolean,
-      mapBox: (box: SlideBox) => SlideBox = box => box, grouped = false): Promise<SlideObject[]> {
+      mapBox: (box: SlideBox) => SlideBox = box => box, canMove = true): Promise<SlideObject[]> {
       const result: SlideObject[] = []
       for (const [position, shape] of elements(root).entries()) {
         if (shape.namespaceURI !== P || !['sp', 'pic', 'cxnSp', 'graphicFrame', 'grpSp'].includes(shape.localName)) continue
         const id = key + '/' + position
         const properties = child(shape, P, 'spPr')
-        const tfm = child(properties, A, 'xfrm') ?? child(shape, P, 'xfrm')
+        const frameTransform = child(shape, P, 'xfrm')
+        const tfm = child(properties, A, 'xfrm') ?? frameTransform
         if (shape.localName === 'grpSp') {
           const gt = child(child(shape, P, 'grpSpPr'), A, 'xfrm'), group = rect(gt)
           const start = child(gt, A, 'chOff'), extent = child(gt, A, 'chExt')
           if (!group || !extent) { complex = true; continue }
           const xRatio = group.width / Math.max(1, num(extent, 'cx', group.width))
           const yRatio = group.height / Math.max(1, num(extent, 'cy', group.height))
-          if (num(gt, 'rot') || enabled(gt, 'flipH') || enabled(gt, 'flipV')) complex = true
+          const transformed = !!num(gt, 'rot') || enabled(gt, 'flipH') || enabled(gt, 'flipV')
+          if (transformed) complex = true
           result.push(...await objectsAt(shape, links, id, isSlide, box => mapBox({
             x: group.x + (box.x - num(start, 'x')) * xRatio,
             y: group.y + (box.y - num(start, 'y')) * yRatio,
             width: box.width * xRatio, height: box.height * yRatio,
-          }), true))
+          }), canMove && !transformed))
           continue
         }
         const layoutShape = isSlide ? corresponding(shape, layoutTree) : undefined
@@ -301,7 +349,7 @@ export async function openPresentation(data: ArrayBuffer) {
         const bodyProps = child(body, A, 'bodyPr')
         const isPicture = shape.localName === 'pic'
         const isFrame = shape.localName === 'graphicFrame'
-        const table = descendants(shape, A, 'tbl')[0]
+        const table = child(child(child(shape, A, 'graphic'), A, 'graphicData'), A, 'tbl')
         if (isFrame || shape.localName === 'cxnSp' || child(properties, A, 'custGeom')) complex = true
         const style = child(shape, P, 'style')
         const geometry = child(properties, A, 'prstGeom')?.getAttribute('prst') || 'rect'
@@ -310,38 +358,61 @@ export async function openPresentation(data: ArrayBuffer) {
         const ph = placeholder(shape)
         const inheriting = ['title', 'ctrTitle'].includes(ph?.getAttribute('type') ?? '') ? 'titleStyle' : ph ? 'bodyStyle' : 'otherStyle'
         const masterDefault = child(descendants(master, P, 'txStyles')[0], P, inheriting)
-        const runs = new Map<string, { run: Element; text: Element }>()
-        const paragraphs = elements(body).filter(el => el.namespaceURI === A && el.localName === 'p').map((paragraph, row) => {
-          const local = child(paragraph, A, 'pPr')
-          const level = 'lvl' + (num(local, 'lvl') + 1) + 'pPr'
-          const masterStyle = child(masterDefault, A, level)
-          const inheritedLayers = [...fallbackShapes].reverse().flatMap(shape => {
-            const tx = child(shape, P, 'txBody')
-            const ls = child(child(tx, A, 'lstStyle'), A, level)
-            const first = child(child(tx, A, 'p'), A, 'pPr')
-            return [ls, first]
+        const runs = new Map<string, RunSource>()
+        function readParagraphs(textBody: Element | undefined, cell?: Element, prefix = ''): Paragraph[] {
+          const sourceParagraphs: (Element | undefined)[] = elements(textBody).filter(el => el.namespaceURI === A && el.localName === 'p')
+          if (cell && !sourceParagraphs.length) sourceParagraphs.push(undefined)
+          return sourceParagraphs.map((paragraph, row) => {
+            const local = child(paragraph, A, 'pPr')
+            const level = 'lvl' + (num(local, 'lvl') + 1) + 'pPr'
+            const masterStyle = child(masterDefault, A, level)
+            const inheritedLayers = [...fallbackShapes].reverse().flatMap(shape => {
+              const tx = child(shape, P, 'txBody')
+              const ls = child(child(tx, A, 'lstStyle'), A, level)
+              const first = child(child(tx, A, 'p'), A, 'pPr')
+              return [ls, first]
+            })
+            const layers = [masterStyle, ...inheritedLayers, child(child(textBody, A, 'lstStyle'), A, level), local]
+            const refFont = textRef?.getAttribute('idx') === 'major' ? '+mj-lt' : '+mn-lt'
+            const base = { ...defaults, color: color(elements(textRef)[0], theme) ?? theme.colors[theme.mapping.tx1] ?? defaults.color,
+              font: theme.fonts[refFont] ?? defaults.font, size: cell ? 13 : inheriting === 'titleStyle' ? 32 : defaults.size }
+            const paraStyle = layers.reduce((prior, layer) => fontStyle(prior, child(layer, A, 'defRPr'), theme), base)
+            const lastWith = (attribute: string) => layers.findLast(el => el?.hasAttribute(attribute))?.getAttribute(attribute)
+            const align = ({ ctr:'center', r:'right', just:'justify' } as const)[lastWith('algn') as 'ctr' | 'r' | 'just'] ?? 'left'
+            const bullets = layers.flatMap(layer => elements(layer).filter(el => ['buNone','buChar','buAutoNum'].includes(el.localName))).at(-1)
+            const segments = elements(paragraph).flatMap((run, column) => {
+              const rid = prefix + row + ':' + column
+              if (run.localName === 'br') return [{ id: rid, text: '\n', style: paraStyle, editable: false }]
+              const text = child(run, A, 't')
+              if (!text) return []
+              const editable = isSlide && run.localName === 'r'
+              if (editable) runs.set(rid, { run, text })
+              return [{ id: rid, text: text.textContent ?? '', style: fontStyle(paraStyle, child(run, A, 'rPr'), theme), editable }]
+            })
+            if (cell && isSlide && !segments.length) {
+              const rid = prefix + row + ':empty'
+              const end = child(paragraph, A, 'endParaRPr')
+              runs.set(rid, () => {
+                const body = textBody ?? child(cell, A, 'txBody') ?? make(cell, A, 'txBody', {}, cell.firstChild)
+                if (!child(body, A, 'bodyPr')) make(body, A, 'bodyPr', {}, body.firstChild)
+                const target = paragraph ?? make(body, A, 'p')
+                const run = make(target, A, 'r', {}, end)
+                if (end) {
+                  const props = make(run, A, 'rPr')
+                  for (const attr of Array.from(end.attributes)) props.setAttributeNS(attr.namespaceURI, attr.name, attr.value)
+                  for (const item of elements(end)) props.appendChild(item.cloneNode(true))
+                }
+                return { run, text: make(run, A, 't') }
+              })
+              segments.push({ id: rid, text: '', style: fontStyle(paraStyle, end, theme), editable: true })
+            }
+            return { align, runs: segments, bullet: bullets?.localName === 'buChar' ? bullets.getAttribute('char') || '•' : bullets?.localName === 'buAutoNum' ? String(row + 1) + '.' : undefined }
           })
-          const layers = [masterStyle, ...inheritedLayers, child(child(body, A, 'lstStyle'), A, level), local]
-          const refFont = textRef?.getAttribute('idx') === 'major' ? '+mj-lt' : '+mn-lt'
-          const base = { ...defaults, color: color(elements(textRef)[0], theme) ?? theme.colors[theme.mapping.tx1] ?? defaults.color,
-            font: theme.fonts[refFont] ?? defaults.font, size: inheriting === 'titleStyle' ? 32 : defaults.size }
-          const paraStyle = layers.reduce((prior, layer) => fontStyle(prior, child(layer, A, 'defRPr'), theme), base)
-          const lastWith = (attribute: string) => layers.findLast(el => el?.hasAttribute(attribute))?.getAttribute(attribute)
-          const align = ({ ctr:'center', r:'right', just:'justify' } as const)[lastWith('algn') as 'ctr' | 'r' | 'just'] ?? 'left'
-          const bullets = layers.flatMap(layer => elements(layer).filter(el => ['buNone','buChar','buAutoNum'].includes(el.localName))).at(-1)
-          const segments = elements(paragraph).flatMap((run, column) => {
-            const rid = row + ':' + column
-            if (run.localName === 'br') return [{ id: rid, text: '\n', style: paraStyle, editable: false }]
-            const text = child(run, A, 't')
-            if (!text) return []
-            const editable = isSlide && run.localName === 'r'
-            if (editable) runs.set(rid, { run, text })
-            return [{ id: rid, text: text.textContent ?? '', style: fontStyle(paraStyle, child(run, A, 'rPr'), theme), editable }]
-          })
-          return { align, runs: segments, bullet: bullets?.localName === 'buChar' ? bullets.getAttribute('char') || '•' : bullets?.localName === 'buAutoNum' ? String(row + 1) + '.' : undefined }
-        })
+        }
+        const paragraphs = readParagraphs(body)
         const blipFill = child(shape, P, 'blipFill') ?? child(properties, A, 'blipFill')
-        const imageId = child(blipFill, A, 'blip')?.getAttributeNS(R, 'embed')
+        const blip = child(blipFill, A, 'blip')
+        const imageId = blip?.getAttributeNS(R, 'embed')
         const image = withImages && imageId ? await loadImage(links.find(item => item.id === imageId)?.part) : undefined
         if (withImages && isPicture && !image) complex = true
         const srcRect = child(blipFill, A, 'srcRect')
@@ -351,23 +422,42 @@ export async function openPresentation(data: ArrayBuffer) {
           const val = bodyAttr(name)
           return val !== undefined && val !== null && Number.isFinite(Number(val)) ? Number(val) : i % 2 ? 45720 : 91440
         }) as SlideObject['inset']
+        const replaceable = isSlide && !!blip
+        const movable = isSlide && canMove && (!!properties || !!table && !!frameTransform)
         const item: SlideObject = {
           id, label: metadata?.getAttribute('name') || (isPicture ? 'Picture' : isFrame ? 'Embedded object' : 'Shape ' + (position + 1)),
-          kind: isFrame ? 'unsupported' : isPicture ? 'picture' : 'shape',
+          kind: table ? 'table' : isFrame ? 'unsupported' : isPicture ? 'picture' : 'shape',
           box: mapBox(original), rotation: num(tfm, 'rot') / 60000, flipX: enabled(tfm, 'flipH'), flipY: enabled(tfm, 'flipV'),
           geometry, fill: fill(properties, theme) ?? fallback.map(node => fill(node, theme)).find(Boolean) ?? fillReference(child(style, A, 'fillRef')),
           stroke: fill(stroke, theme), strokeWidth: num(stroke, 'w', 12700),
-          image, crop: srcRect ? ['l','t','r','b'].map(name => num(srcRect, name) / 100000) as SlideObject['crop'] : undefined,
+          image, replaceable, crop: srcRect ? ['l','t','r','b'].map(name => num(srcRect, name) / 100000) as SlideObject['crop'] : undefined,
           paragraphs, inset, anchor: bodyAttr('anchor') === 'ctr' ? 'center' : bodyAttr('anchor') === 'b' ? 'end' : 'start',
-          editable: withImages && isSlide && (!!runs.size || !!properties && !grouped),
-          movable: isSlide && !!properties && !grouped,
+          editable: false,
+          movable,
         }
         if (table) {
           item.label = 'Table'
-          item.table = descendants(table, A, 'tr').map(row => elements(row).filter(cell => cell.localName === 'tc')
-            .map(cell => descendants(cell, A, 't').map(text => text.textContent).join(' ')))
+          item.table = {
+            columns: elements(child(table, A, 'tblGrid')).map(col => Math.max(1, num(col, 'w', 1))),
+            rows: elements(table).filter(row => row.localName === 'tr').map((row, rowIndex) => ({
+              height: Math.max(1, num(row, 'h', 1)),
+              cells: elements(row).filter(cell => cell.localName === 'tc').flatMap((cell, column) => {
+                if (enabled(cell, 'hMerge') || enabled(cell, 'vMerge')) return []
+                const props = child(cell, A, 'tcPr')
+                const anchor = props?.getAttribute('anchor')
+                return [{
+                  column, columns: Math.max(1, num(cell, 'gridSpan', 1)), rows: Math.max(1, num(cell, 'rowSpan', 1)),
+                  paragraphs: readParagraphs(child(cell, A, 'txBody'), cell, 'cell:' + rowIndex + ':' + column + ':'),
+                  fill: fill(props, theme),
+                  inset: ['marL','marT','marR','marB'].map((name, i) => num(props, name, i % 2 ? 45720 : 91440)) as SlideObject['inset'],
+                  anchor: anchor === 'b' ? 'end' : anchor === 't' ? 'start' : 'center',
+                }]
+              }),
+            })),
+          }
         }
-        if (isSlide && properties) source.set(id, { properties, runs, original: item })
+        item.editable = withImages && isSlide && (runs.size > 0 || replaceable || movable)
+        if (isSlide) source.set(id, { properties, frameTransform, table, blip, runs, original: item, localBox: original })
         result.push(item)
       }
       return result
@@ -415,21 +505,74 @@ export async function openPresentation(data: ArrayBuffer) {
       if (!changes.length && !edits.added.length) return new Blob([data], { type: OFFICE_MIME.pptx })
       const output = await JSZip.loadAsync(data)
       const serializer = new XMLSerializer()
+      let mediaNumber = 0
+      let contentTypes: Document | undefined
       for (const [index, path] of slidePaths.entries()) {
         const objectEdits = changes.filter(([id]) => id.startsWith(path + '/'))
         const inserted = edits.added.filter(item => item.slide === path)
         if (!objectEdits.length && !inserted.length) continue
         const { doc, tree, source } = await inspect(index, output, false)
+        const relPath = relationshipsPath(path!)
+        let slideRelationships: Document | undefined
+        let nextRelId = 0
         for (const [id, edit] of objectEdits) {
           const object = source.get(id)
           if (!object) throw new Error('A changed object could not be found in the original slide.')
           if (edit.box) {
-            if (!object.original.movable) throw new Error('Grouped objects can be edited in place. Move the group in PowerPoint.')
-            setBox(object.properties, edit.box)
+            const container = object.properties ?? object.frameTransform
+            if (!object.original.movable || !container) throw new Error('This object cannot be moved or resized in the editor.')
+            const { box } = object.original, local = object.localBox
+            const xScale = local.width / box.width, yScale = local.height / box.height
+            const target = {
+              x: local.x + (edit.box.x - box.x) * xScale,
+              y: local.y + (edit.box.y - box.y) * yScale,
+              width: Math.round(edit.box.width * xScale),
+              height: Math.round(edit.box.height * yScale),
+            }
+            setBox(container, target, object.properties ? undefined : object.frameTransform)
+            if (object.table && (local.width !== target.width || local.height !== target.height)) scaleTableGrid(object.table, target)
+          }
+          if (edit.picture) {
+            const { blip } = object
+            const { blob } = edit.picture
+            const extension = pictureExtension(blob.type)
+            if (!blip || !extension || !blob.size || blob.size > 24_000_000) throw new Error('Choose a PNG or JPEG picture under 24 MB.')
+            if (!contentTypes) {
+              const types = output.file('[Content_Types].xml')
+              contentTypes = readXml(types ? await types.async('string') : '<Types xmlns="' + CONTENT_TYPES + '"/>')
+            }
+            let mediaName: string
+            do { mediaName = 'editor-picture-' + ++mediaNumber + '.' + extension } while (output.file('ppt/media/' + mediaName))
+            const mediaPart = 'ppt/media/' + mediaName
+            output.file(mediaPart, await blob.arrayBuffer())
+            if (!elements(contentTypes.documentElement).some(node =>
+              node.localName === 'Default' && node.getAttribute('Extension')?.toLowerCase() === extension && node.getAttribute('ContentType') === blob.type)) {
+              const override = contentTypes.createElementNS(CONTENT_TYPES, 'Override')
+              override.setAttribute('PartName', '/' + mediaPart)
+              override.setAttribute('ContentType', blob.type)
+              contentTypes.documentElement.appendChild(override)
+            }
+            if (!slideRelationships) {
+              const existingRels = output.file(relPath)
+              slideRelationships = readXml(existingRels ? await existingRels.async('string') : '<Relationships xmlns="' + PACKAGE_RELS + '"/>')
+            }
+            const usedIds = new Set(elements(slideRelationships.documentElement).map(node => node.getAttribute('Id')))
+            let relationId: string
+            do { relationId = 'rId' + ++nextRelId } while (usedIds.has(relationId))
+            const relation = slideRelationships.createElementNS(PACKAGE_RELS, 'Relationship')
+            relation.setAttribute('Id', relationId)
+            relation.setAttribute('Type', R + '/image')
+            relation.setAttribute('Target', '../'.repeat(path!.split('/').length - 2) + 'media/' + mediaName)
+            slideRelationships.documentElement.appendChild(relation)
+            blip.setAttributeNS(R, 'r:embed', relationId)
+            blip.removeAttributeNS(R, 'link')
+            // Office can prefer an alternate image such as an SVG from the old blip's extensions.
+            child(blip, A, 'extLst')?.remove()
           }
           for (const runId of new Set([...Object.keys(edit.runs ?? {}), ...Object.keys(edit.styles ?? {})])) {
-            const run = object.runs.get(runId)
-            if (!run) throw new Error('An edited text segment could not be found in the original slide.')
+            const target = object.runs.get(runId)
+            if (!target) throw new Error('An edited text segment could not be found in the original slide.')
+            const run = typeof target === 'function' ? target() : target
             if (edit.styles?.[runId]) writeStyle(run.run, edit.styles[runId])
             if (edit.runs?.[runId] !== undefined) replaceRunText(run.run, run.text, edit.runs[runId])
           }
@@ -454,7 +597,9 @@ export async function openPresentation(data: ArrayBuffer) {
           replaceRunText(run, text, box.text)
         }
         output.file(path!, serializer.serializeToString(doc))
+        if (slideRelationships) output.file(relPath, serializer.serializeToString(slideRelationships))
       }
+      if (contentTypes) output.file('[Content_Types].xml', serializer.serializeToString(contentTypes))
       return output.generateAsync({ type: 'blob', mimeType: OFFICE_MIME.pptx, compression: 'DEFLATE' })
     },
   }

@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { ChevronLeft, ChevronRight, FileText, ZoomIn, ZoomOut, Download } from 'lucide-react'
 import type { PDFDocumentProxy, RenderTask } from 'pdfjs-dist'
 import { getFileEditorKind } from '@/lib/editor/file-types'
@@ -19,9 +19,10 @@ interface PreviewProps {
   paperSize?: string
   photoSize?: string
   onPageCount?: (count: number) => void
+  renderError?: (message: string, retry: () => void) => ReactNode
 }
 
-export function DocumentPreview({ file, width = 460, height = 650, grayscale = false, paperSize, photoSize, onPageCount,printMargin=0, pageLayout, onImageMove }: PreviewProps) {
+export function DocumentPreview({ file, width = 460, height = 650, grayscale = false, paperSize, photoSize, onPageCount,printMargin=0, pageLayout, onImageMove, renderError }: PreviewProps) {
   const drag = useRef<{ x: number; y: number } | null>(null)
   const pageWidth = useRef(595.28)
   const container = useRef<HTMLDivElement>(null)
@@ -120,7 +121,7 @@ export function DocumentPreview({ file, width = 460, height = 650, grayscale = f
 
   return <div ref={container} className="document-preview" style={{ width: '100%', maxWidth: width }}>
     {paperSize && <div className="preview-paper-info" aria-live="polite"><span>{PAPER_LABELS[paperSize] ?? paperSize}</span><small>Fit to paper</small></div>}
-    <div className="preview-canvas-area" style={{ maxHeight: height + 20 }} aria-busy={loading || rendering}>
+    {error && renderError ? renderError(error, () => setRetry(value => value + 1)) : <div className="preview-canvas-area" style={{ maxHeight: height + 20 }} aria-busy={loading || rendering}>
       {loading && <p role="status">{kind === 'office' ? 'Rendering the original document layout…' : 'Loading preview…'}</p>}
       {error && <div className="preview-error" role="alert"><FileText size={32} /><p>{error}</p><small>Your file is kept. A PDF exported from your document can also be uploaded.</small><p><button type="button" className="button button-outline" onClick={() => setRetry(value => value + 1)}>Retry preview</button></p></div>}
       <canvas ref={canvas} role="img" aria-label={'Page ' + (pageIndex + 1) + ' of ' + file.name + (paperSize ? ' on ' + paperSize + ' paper' : '')}
@@ -128,7 +129,7 @@ export function DocumentPreview({ file, width = 460, height = 650, grayscale = f
         onPointerCancel={() => { drag.current = null }}
         onPointerUp={event => { const start = drag.current; drag.current = null; if (!start || !onImageMove) return; const factor = pageWidth.current * 25.4 / 72 / event.currentTarget.getBoundingClientRect().width; onImageMove((event.clientX - start.x) * factor, (event.clientY - start.y) * factor) }}
         style={{ display: pdf && !error ? 'block' : 'none', filter: grayscale ? 'grayscale(1)' : undefined, touchAction: onImageMove ? 'none' : undefined, cursor: onImageMove ? 'move' : undefined, maxWidth: zoom === 1 ? '100%' : undefined }} />
-    </div>
+    </div>}
     {pdf && !error && <div className="preview-controls">
       <button type="button" aria-label="Previous preview page" onClick={() => setPageIndex(current => current - 1)} disabled={pageIndex === 0}><ChevronLeft size={18} /></button>
       <span>Page {pageIndex + 1} of {pdf.numPages}</span>

@@ -90,3 +90,56 @@ test('edits save as native PPTX runs, a moved picture and an added textbox witho
     } finally { result.dispose() }
   } finally { document.dispose() }
 })
+
+test('editing a table and replacing a shared picture preserves native cells and the other picture', async () => {
+  const { zip } = await deckFixture()
+  const path = 'ppt/slides/slide7.xml'
+  const original = await zip.file(path).async('string')
+  const picture = original.match(/<p:pic>.*?<\/p:pic>/)[0]
+  const cell = text => '<a:tc><a:txBody><a:bodyPr/><a:p>' + text + '</a:p></a:txBody><a:tcPr/></a:tc>'
+  const table = '<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="5" name="Register table"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>'
+    + '<p:xfrm><a:off x="1000000" y="3200000"/><a:ext cx="5000000" cy="1600000"/></p:xfrm>'
+    + '<a:graphic><a:graphicData uri="' + A + '/table"><a:tbl><a:tblPr/><a:tblGrid><a:gridCol w="1500000"/><a:gridCol w="3500000"/></a:tblGrid>'
+    + '<a:tr h="600000"><a:tc gridSpan="2"><a:txBody><a:bodyPr/><a:p><a:r><a:rPr b="1"/><a:t>Header</a:t></a:r></a:p></a:txBody><a:tcPr/></a:tc><a:tc hMerge="1"/></a:tr>'
+    + '<a:tr h="1000000">' + cell('<a:r><a:t>0x03</a:t></a:r>') + cell('<a:endParaRPr sz="1400"/>') + '</a:tr>'
+    + '</a:tbl></a:graphicData></a:graphic></p:graphicFrame>'
+  zip.file(path, original.replace('<p:extLst/>', picture.replace('id="3" name="Photo"', 'id="4" name="Shared Photo"') + table + '<p:extLst/>'))
+  const imageContent = await zip.file('ppt/media/example.png').async('uint8array')
+  const replacement = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIW2P4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==', 'base64')
+  const doc = await openPresentation(await zip.generateAsync({ type:'arraybuffer' }))
+  try {
+    const [, photo, sharedPhoto, register] = (await doc.slide(0)).objects
+    assert.equal(register.kind,'table')
+    assert.equal(register.editable,true)
+    assert.equal(register.table.rows[0].cells.length,1)
+    const header = register.table.rows[0].cells[0].paragraphs[0].runs[0]
+    const blank = register.table.rows[1].cells[1].paragraphs[0].runs[0]
+    const saved = await doc.save({ added:[], objects:{
+      [register.id]:{
+        box:{ ...register.box, width:6000000, height:2000000 },
+        runs:{ [header.id]:'Register map', [blank.id]:'Enabled\nby firmware' },
+      },
+      [photo.id]:{ picture:{ blob:new Blob([replacement], { type:'image/png' }), url:'unused' } },
+    } })
+    const savedZip = await JSZip.loadAsync(await saved.arrayBuffer())
+    assert.deepEqual(await savedZip.file('ppt/media/example.png').async('uint8array'), imageContent)
+    assert.deepEqual(await savedZip.file('ppt/media/editor-picture-1.png').async('nodebuffer'), replacement)
+    assert.match(await savedZip.file('[Content_Types].xml').async('string'), /PartName="\/ppt\/media\/editor-picture-1.png" ContentType="image\/png"/)
+    const reopened = await openPresentation(await saved.arrayBuffer())
+    try {
+      const [, changedPhoto, unchangedPhoto, changedTable] = (await reopened.slide(0)).objects
+      assert.equal(unchangedPhoto.id,sharedPhoto.id)
+      assert.notEqual(changedPhoto.image,unchangedPhoto.image)
+      assert.equal(changedPhoto.crop[0],.1)
+      assert.equal(changedPhoto.rotation,1)
+      assert.equal(changedTable.box.width,6000000)
+      assert.deepEqual(changedTable.table.columns,[1800000,4200000])
+      assert.equal(changedTable.table.rows[0].cells[0].columns,2)
+      assert.equal(changedTable.table.rows[0].cells[0].paragraphs[0].runs[0].text,'Register map')
+      assert.equal(changedTable.table.rows[0].cells[0].paragraphs[0].runs[0].style.bold,true)
+      const filled = changedTable.table.rows[1].cells[1].paragraphs[0].runs
+      assert.deepEqual(filled.map(run => run.text),['Enabled','\n','by firmware'])
+      assert.equal(filled[0].style.size,14)
+    } finally { reopened.dispose() }
+  } finally { doc.dispose() }
+})
